@@ -1,0 +1,6 @@
+{
+  "name": "Vela SFTP",
+  "description": "Wi-Fi 5+ secure Android-to-desktop file transfer over SFTP with AES-256-GCM encryption, real-time throughput graphs, queue management, and Material You dark mode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

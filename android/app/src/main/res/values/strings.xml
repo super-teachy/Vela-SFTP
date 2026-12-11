@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Vela SFTP</string>
+    <string name="title_activity_main">Vela SFTP</string>
+    <string name="package_name">com.aadicore.velasftp</string>
+    <string name="custom_url_scheme">com.aadicore.velasftp</string>
+</resources>

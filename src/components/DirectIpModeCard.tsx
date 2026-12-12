@@ -16,6 +16,8 @@ import type { DirectIpSnapshot } from '../lib/directIp';
 interface DirectIpModeCardProps {
   snapshot: DirectIpSnapshot;
   onRefresh: () => void;
+  publicIpLookupEnabled: boolean;
+  onTogglePublicIpLookup: (enabled: boolean) => void;
   defaultSftpPort?: number;
   defaultHttpPort?: number;
   defaultUsername?: string;
@@ -60,6 +62,8 @@ const CopyLinkRow: React.FC<CopyLinkRowProps> = ({ id, label, value, copiedId, o
 export const DirectIpModeCard: React.FC<DirectIpModeCardProps> = ({
   snapshot,
   onRefresh,
+  publicIpLookupEnabled,
+  onTogglePublicIpLookup,
   defaultSftpPort = 2222,
   defaultHttpPort = 8080,
   defaultUsername = 'vela',
@@ -121,8 +125,9 @@ export const DirectIpModeCard: React.FC<DirectIpModeCardProps> = ({
           ? 'Host Network Interface'
           : 'Not detected';
 
-  const wanSourceLabel =
-    snapshot.wanSource === 'webrtc+ipify'
+  const wanSourceLabel = !publicIpLookupEnabled
+    ? 'Lookup disabled'
+    : snapshot.wanSource === 'webrtc+ipify'
       ? 'STUN + ipify'
       : snapshot.wanSource === 'webrtc-stun'
         ? 'WebRTC STUN (srflx)'
@@ -150,8 +155,8 @@ export const DirectIpModeCard: React.FC<DirectIpModeCardProps> = ({
               )}
             </div>
             <p className="text-xs sm:text-sm text-[var(--md-on-surface-variant)] mt-0.5 leading-relaxed">
-              Live Local Router/LAN IP and Public Internet IPs for direct same-Wi-Fi transfers or
-              router port-forwarding / UPnP sharing.
+              Local Router/LAN IP and optional public Internet IPs for direct same-Wi-Fi transfers
+              or router port-forwarding / UPnP sharing.
             </p>
           </div>
         </div>
@@ -169,6 +174,22 @@ export const DirectIpModeCard: React.FC<DirectIpModeCardProps> = ({
           {snapshot.isLoading ? 'Detecting IPs…' : 'Refresh IPs'}
         </button>
       </div>
+
+      <label className="flex items-start gap-3 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] p-3.5 text-xs text-[var(--md-on-surface-variant)]">
+        <input
+          type="checkbox"
+          checked={publicIpLookupEnabled}
+          onChange={(event) => onTogglePublicIpLookup(event.target.checked)}
+          className="mt-0.5 accent-[var(--md-primary)]"
+        />
+        <span>
+          <span className="block font-semibold text-[var(--md-on-surface)]">
+            Allow public IP lookup
+          </span>
+          When enabled, this diagnostic contacts Google STUN and ipify to detect your public IP.
+          This preference does not disable STUN used separately for WebRTC transfers.
+        </span>
+      </label>
 
       {/* Live IP Readouts */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -222,7 +243,12 @@ export const DirectIpModeCard: React.FC<DirectIpModeCardProps> = ({
           </div>
           <div className="flex items-center justify-between gap-2 min-w-0">
             <span className="font-mono-tabular text-sm font-bold text-[var(--md-on-surface)] truncate">
-              {snapshot.publicIpv4 || (snapshot.isLoading ? 'Probing STUN…' : 'Not detected')}
+              {snapshot.publicIpv4 ||
+                (snapshot.isLoading
+                  ? 'Looking up…'
+                  : publicIpLookupEnabled
+                    ? 'Not detected'
+                    : 'Lookup disabled')}
             </span>
             {snapshot.publicIpv4 && (
               <button
@@ -253,12 +279,21 @@ export const DirectIpModeCard: React.FC<DirectIpModeCardProps> = ({
               Public IPv6
             </span>
             <span className="text-[10px] font-mono-tabular text-[var(--md-on-surface-variant)]">
-              {snapshot.publicIpv6 ? 'Global Unicast' : 'IPv4-only link'}
+              {snapshot.publicIpv6
+                ? 'Global Unicast'
+                : publicIpLookupEnabled
+                  ? 'IPv4-only link'
+                  : 'Lookup disabled'}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2 min-w-0">
             <span className="font-mono-tabular text-xs font-bold text-[var(--md-on-surface)] truncate">
-              {snapshot.publicIpv6 || (snapshot.isLoading ? 'Probing IPv6…' : 'Unavailable on network')}
+              {snapshot.publicIpv6 ||
+                (snapshot.isLoading
+                  ? 'Looking up…'
+                  : publicIpLookupEnabled
+                    ? 'Unavailable on network'
+                    : 'Lookup disabled')}
             </span>
             {snapshot.publicIpv6 && (
               <button
@@ -279,7 +314,9 @@ export const DirectIpModeCard: React.FC<DirectIpModeCardProps> = ({
           <p className="text-[11px] text-[var(--md-on-surface-variant)] leading-snug">
             {snapshot.publicIpv6
               ? 'Routable end-to-end without IPv4 NAT on IPv6-capable peers.'
-              : 'No global IPv6 prefix detected; WebRTC STUN works across NAT.'}
+              : publicIpLookupEnabled
+                ? 'No global IPv6 prefix detected; WebRTC STUN works across NAT.'
+                : 'Enable public IP lookup to check whether this network has a global IPv6 address.'}
           </p>
         </div>
       </div>
@@ -413,7 +450,9 @@ export const DirectIpModeCard: React.FC<DirectIpModeCardProps> = ({
               <Info className="w-4 h-4 text-[var(--md-primary)] shrink-0" aria-hidden="true" />
               <span>
                 {snapshot.error ||
-                  'No active LAN or public IP detected yet. Connect to Wi-Fi or tap Refresh IPs.'}
+                  (publicIpLookupEnabled
+                    ? 'No active LAN or public IP detected yet. Connect to Wi-Fi or tap Refresh IPs.'
+                    : 'No LAN IP detected. Enable public IP lookup to check for public addresses.')}
               </span>
             </div>
           )}

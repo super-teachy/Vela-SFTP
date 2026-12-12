@@ -99,6 +99,8 @@ interface SecurityRadioPanelProps {
   onLocalServerStarted?: (info: LocalSftpServerInfo) => void;
   directIpSnapshot?: DirectIpSnapshot;
   onRefreshDirectIp?: () => void;
+  publicIpLookupEnabled: boolean;
+  onTogglePublicIpLookup: (enabled: boolean) => void;
 }
 
 
@@ -157,6 +159,8 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
   onLocalServerStarted,
   directIpSnapshot,
   onRefreshDirectIp,
+  publicIpLookupEnabled,
+  onTogglePublicIpLookup,
 }) => {
   const [serverDraft, setServerDraft] = React.useState(serverBaseUrl);
   const [receiverDraft, setReceiverDraft] = React.useState(publicReceiverUrl);
@@ -551,6 +555,8 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
         <DirectIpModeCard
           snapshot={directIpSnapshot ?? INITIAL_DIRECT_IP_SNAPSHOT}
           onRefresh={onRefreshDirectIp}
+          publicIpLookupEnabled={publicIpLookupEnabled}
+          onTogglePublicIpLookup={onTogglePublicIpLookup}
           defaultSftpPort={localSftpServer?.port || directSftpConfig.port || 2222}
           defaultHttpPort={resolvedHttpPort}
           defaultUsername={localSftpServer?.username || directSftpConfig.username || 'vela'}
@@ -559,22 +565,24 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
         />
       )}
 
-      {/* Wi-Fi 5+ Strict Hardware Gate */}
+      {/* Wi-Fi 5+ Transfer Policy */}
       <section className="m3-surface rounded-3xl p-5 sm:p-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-[var(--md-outline-variant)]">
           <div>
             <h2 className="text-base sm:text-lg font-semibold text-[var(--md-on-surface)] tracking-tight">
-              Wi-Fi 5+ Radio Enforcement Gate
+              Wi-Fi 5+ Transfer Policy
             </h2>
             <p className="text-xs sm:text-sm text-[var(--md-on-surface-variant)] mt-0.5">
-              Requires IEEE 802.11ac (Wi-Fi 5) or newer on 5 GHz / 6 GHz.
+              Requires IEEE 802.11ac (Wi-Fi 5) or newer.
               {nativeWifiLink
                 ? ` Hardware link: ${nativeWifiLink.wifiStandard} · ${
                     nativeWifiLink.frequencyMhz > 0 ? `${nativeWifiLink.frequencyMhz} MHz` : 'Wired/Unknown band'
                   } · ${nativeWifiLink.linkSpeedMbps} Mbps${
                     nativeWifiLink.localIp ? ` · IP ${nativeWifiLink.localIp}` : ''
                   }.`
-                : ' Verified on both Android client and SFTP endpoint.'}
+                : isNativePluginReady
+                  ? ' Native hardware details are not currently available.'
+                  : ' Browser profile is an estimate based on available network hints; it does not verify the actual Wi-Fi standard.'}
             </p>
           </div>
 
@@ -603,7 +611,11 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
               ) : (
                 <ShieldAlert className="w-4 h-4" />
               )}
-              {wifiProfile.compliant ? 'Allowed (Wi-Fi 5+)' : 'Blocked'}
+              {wifiProfile.compliant
+                ? isNativePluginReady
+                  ? 'Allowed (profile)'
+                  : 'Allowed (estimated)'
+                : 'Blocked (profile)'}
             </div>
           </div>
           <div>
@@ -619,17 +631,18 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
             </div>
           </div>
           <div>
-            <div className="text-xs text-[var(--md-on-surface-variant)]">Last Verified</div>
+            <div className="text-xs text-[var(--md-on-surface-variant)]">Last Probed</div>
             <div className="font-mono-tabular text-sm font-semibold text-[var(--md-on-surface)] mt-0.5">
               {linkProbe ? formatClock(linkProbe.checkedAt) : 'Not probed'}
             </div>
           </div>
         </div>
 
-        {/* Radio Profile Selector (Test Compliant vs Blocked Hardware Links) */}
+        {/* Radio Profile Selector */}
         <div className="pt-5">
           <div className="text-xs font-medium text-[var(--md-on-surface-variant)] mb-3">
-            Active Radio Link Profile (select a legacy band below to verify strict Wi-Fi 5+ lockout)
+            Select a profile to evaluate the transfer policy. Browser selections are estimates,
+            not hardware verification.
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
             {WIFI_RADIO_PROFILES.map((profile) => {

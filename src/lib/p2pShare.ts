@@ -15,19 +15,18 @@ import type {
   GlobalShareType,
   P2PSeedingState,
 } from '../types/transfer';
+import {
+  DISK_STREAM_THRESHOLD_BYTES,
+  MAX_EAGER_SHA256_BYTES,
+  P2P_CHUNK_SIZE_BYTES,
+} from './p2pConstants';
 
 // 48 KB raw chunk -> 49,184 bytes encrypted frame (safely below universal 64 KB WebRTC SCTP limit)
-export const P2P_CHUNK_SIZE_BYTES = 48 * 1024;
+export { DISK_STREAM_THRESHOLD_BYTES, MAX_EAGER_SHA256_BYTES, P2P_CHUNK_SIZE_BYTES } from './p2pConstants';
 
 // Unlimited direct peer-to-peer file or folder sharing (no size limit, 0 bytes uploaded to server)
 export const P2P_UNLIMITED_SIZE = true;
 export const MAX_P2P_SHARE_BYTES = Number.MAX_SAFE_INTEGER;
-
-// Full SHA-256 verification for files up to 200 MB; larger P2P files rely on per-chunk AES-256-GCM authentication tags
-export const MAX_EAGER_SHA256_BYTES = 200 * 1024 * 1024;
-
-// Threshold above which we offer direct-to-disk streaming via File System Access API when supported
-export const DISK_STREAM_THRESHOLD_BYTES = 256 * 1024 * 1024;
 
 export interface DiskWritableStream {
   write: (data: BufferSource) => Promise<void>;

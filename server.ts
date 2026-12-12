@@ -8,6 +8,7 @@ import zlib from 'node:zlib';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
+import { pruneStaleChunkDirectories } from './src/server/chunkStorage';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -344,7 +345,9 @@ function evictSession(code: string): void {
   }
   sessions.delete(code);
   const sessionDir = path.join(CHUNK_STORAGE_ROOT, code);
-  void fs.promises.rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+  void fs.promises.rm(sessionDir, { recursive: true, force: true }).catch((error) => {
+    console.error(`Could not remove expired SFTP chunk storage for session ${code}:`, error);
+  });
 }
 
 function pruneExpiredSessions(): void {
@@ -720,6 +723,11 @@ function collectExportableAppFiles(): Array<{ name: string; data: Buffer; mtime:
 }
 
 async function startServer(): Promise<void> {
+  const removedChunkDirectories = await pruneStaleChunkDirectories(CHUNK_STORAGE_ROOT, SESSION_TTL_MS);
+  if (removedChunkDirectories > 0) {
+    console.info(`Removed ${removedChunkDirectories} stale SFTP chunk-storage director${removedChunkDirectories === 1 ? 'y' : 'ies'}.`);
+  }
+
   const app = express();
   app.set('trust proxy', 1);
 
@@ -763,6 +771,14 @@ async function startServer(): Promise<void> {
   const cleanupTimer = setInterval(() => {
     pruneExpiredSessions();
     pruneExpiredGlobalShares();
+    void pruneStaleChunkDirectories(
+      CHUNK_STORAGE_ROOT,
+      SESSION_TTL_MS,
+      Date.now(),
+      new Set(sessions.keys())
+    ).catch((error) => {
+      console.error('Could not prune stale SFTP chunk storage:', error);
+    });
     const now = Date.now();
     for (const map of [joinAttempts, announceAttempts, shareAttempts, exportAttempts]) {
       for (const [key, entry] of map.entries()) {
@@ -1099,9 +1115,6 @@ async function startServer(): Promise<void> {
     };
 
     session.files.set(fileId, record);
-    const fileDir = path.join(CHUNK_STORAGE_ROOT, session.code, fileId);
-    void fs.promises.mkdir(fileDir, { recursive: true }).catch(() => {});
-
     res.status(201).json({
       fileId,
       name: record.name,
@@ -1150,6 +1163,9 @@ async function startServer(): Promise<void> {
       try {
         await fs.promises.mkdir(fileDir, { recursive: true });
         await fs.promises.writeFile(chunkPath, bodyBuffer);
+        const sessionDir = path.join(CHUNK_STORAGE_ROOT, session.code);
+        const now = new Date();
+        await fs.promises.utimes(sessionDir, now, now);
       } catch {
         res.status(507).json({
           error: 'STORAGE_WRITE_FAILED',
@@ -1230,7 +1246,9 @@ async function startServer(): Promise<void> {
     totalStoredBytes = Math.max(0, totalStoredBytes - file.bytesStored);
     session.files.delete(fileId);
     const fileDir = path.join(CHUNK_STORAGE_ROOT, session.code, fileId);
-    void fs.promises.rm(fileDir, { recursive: true, force: true }).catch(() => {});
+    void fs.promises.rm(fileDir, { recursive: true, force: true }).catch((error) => {
+      console.error(`Could not remove deleted SFTP chunk storage for file ${fileId}:`, error);
+    });
     res.status(200).json({ deleted: true, fileId });
   });
 

@@ -95,6 +95,8 @@ interface VelaDropPanelProps {
   onOpenShareLinkOrCode?: (rawInput: string) => Promise<void> | void;
   directIpSnapshot?: DirectIpSnapshot;
   onRefreshDirectIp?: () => void;
+  publicIpLookupEnabled: boolean;
+  onTogglePublicIpLookup: (enabled: boolean) => void;
   directSftpPort?: number;
   directHttpPort?: number;
   directSftpUsername?: string;
@@ -173,6 +175,8 @@ export const VelaDropPanel: React.FC<VelaDropPanelProps> = ({
   onOpenShareLinkOrCode,
   directIpSnapshot,
   onRefreshDirectIp,
+  publicIpLookupEnabled,
+  onTogglePublicIpLookup,
   directSftpPort = 2222,
   directHttpPort = 8080,
   directSftpUsername = 'vela',
@@ -1159,6 +1163,8 @@ export const VelaDropPanel: React.FC<VelaDropPanelProps> = ({
         <DirectIpModeCard
           snapshot={directIpSnapshot ?? INITIAL_DIRECT_IP_SNAPSHOT}
           onRefresh={onRefreshDirectIp}
+          publicIpLookupEnabled={publicIpLookupEnabled}
+          onTogglePublicIpLookup={onTogglePublicIpLookup}
           defaultSftpPort={directSftpPort}
           defaultHttpPort={directHttpPort}
           defaultUsername={directSftpUsername}

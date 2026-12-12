@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { StatusBar, Style } from '@capacitor/status-bar';
@@ -24,39 +24,18 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { DesktopPairPanel } from './components/DesktopPairPanel';
-import { GlobalSharePanel, type CreateGlobalShareOptions } from './components/GlobalSharePanel';
-import { GlobalShareReceiver } from './components/GlobalShareReceiver';
-import { NetworkScanPanel } from './components/NetworkScanPanel';
-import { QueuePanel } from './components/QueuePanel';
-import { SecurityRadioPanel } from './components/SecurityRadioPanel';
+import type { CreateGlobalShareOptions } from './components/GlobalSharePanel';
 import { ThemeSwitcher } from './components/ThemeSwitcher';
-import { TransferDashboard } from './components/TransferDashboard';
-import { TransferGraph } from './components/TransferGraph';
-import { VelaDropPanel } from './components/VelaDropPanel';
 import { WifiGateBanner } from './components/WifiGateBanner';
-import {
-  INITIAL_DIRECT_IP_SNAPSHOT,
-  detectDirectIpSnapshot,
-  type DirectIpSnapshot,
-} from './lib/directIp';
 import { formatBytes } from './lib/format';
+import { useDirectIpLookup } from './hooks/useDirectIpLookup';
 import { VELA_THEME_PALETTES, isValidMaterialSeed } from './lib/themes';
 import {
   DISK_STREAM_THRESHOLD_BYTES,
   MAX_EAGER_SHA256_BYTES,
   P2P_CHUNK_SIZE_BYTES,
-  P2PShareHost,
-  ServerlessP2PHost,
-  decodeServerlessSharePayload,
-  downloadFileViaP2P,
-  downloadFolderSelectionViaP2P,
-  encodeServerlessSharePayload,
-  tryOpenDiskSaveStream,
-  type DiskWritableStream,
-  type HostFileEntry,
-  type P2PHostHandle,
-} from './lib/p2pShare';
+} from './lib/p2pConstants';
+import type { DiskWritableStream, HostFileEntry, P2PHostHandle, P2PShareHost } from './lib/p2pShare';
 import {
   getMultiRadioFusionProfile,
   getProximityCapabilities,
@@ -154,6 +133,44 @@ import type {
   VelaDropPeer,
   WifiStandardId,
 } from './types/transfer';
+
+const DesktopPairPanel = lazy(() =>
+  import('./components/DesktopPairPanel').then((module) => ({ default: module.DesktopPairPanel }))
+);
+const GlobalSharePanel = lazy(() =>
+  import('./components/GlobalSharePanel').then((module) => ({
+    default: module.GlobalSharePanel,
+  }))
+);
+const GlobalShareReceiver = lazy(() =>
+  import('./components/GlobalShareReceiver').then((module) => ({
+    default: module.GlobalShareReceiver,
+  }))
+);
+const NetworkScanPanel = lazy(() =>
+  import('./components/NetworkScanPanel').then((module) => ({ default: module.NetworkScanPanel }))
+);
+const QueuePanel = lazy(() =>
+  import('./components/QueuePanel').then((module) => ({ default: module.QueuePanel }))
+);
+const SecurityRadioPanel = lazy(() =>
+  import('./components/SecurityRadioPanel').then((module) => ({
+    default: module.SecurityRadioPanel,
+  }))
+);
+const TransferDashboard = lazy(() =>
+  import('./components/TransferDashboard').then((module) => ({
+    default: module.TransferDashboard,
+  }))
+);
+const TransferGraph = lazy(() =>
+  import('./components/TransferGraph').then((module) => ({ default: module.TransferGraph }))
+);
+const VelaDropPanel = lazy(() =>
+  import('./components/VelaDropPanel').then((module) => ({
+    default: module.VelaDropPanel,
+  }))
+);
 
 const THEME_STORAGE_KEY = 'vela-sftp-theme';
 const SEED_STORAGE_KEY = 'vela-sftp-seed';
@@ -424,10 +441,12 @@ export default function App() {
   const isNativePluginReady = useMemo(() => isVelaNativeAvailable(), []);
   const [serverReachable, setServerReachable] = useState<boolean | null>(null);
   const [nativeWifiLink, setNativeWifiLink] = useState<WifiLinkInfo | null>(null);
-  const [directIpSnapshot, setDirectIpSnapshot] = useState<DirectIpSnapshot>(() => ({
-    ...INITIAL_DIRECT_IP_SNAPSHOT,
-    isLoading: true,
-  }));
+  const {
+    directIpSnapshot,
+    publicIpLookupEnabled,
+    refreshDirectIp,
+    handleTogglePublicIpLookup,
+  } = useDirectIpLookup({ nativeWifiLink, isNativePluginReady, networkInterfaces });
   const [directSftpConfig, setDirectSftpConfig] = useState<DirectSftpConfig>(
     getInitialDirectSftpConfig
   );
@@ -636,29 +655,6 @@ export default function App() {
       setIsProbing(false);
     }
   }, []);
-
-  const refreshDirectIp = useCallback(async () => {
-    setDirectIpSnapshot((prev) => ({ ...prev, isLoading: true, error: null }));
-    try {
-      const next = await detectDirectIpSnapshot({
-        nativeWifiLink,
-        isNativePluginReady,
-        networkInterfaces,
-      });
-      setDirectIpSnapshot(next);
-    } catch (err) {
-      setDirectIpSnapshot((prev) => ({
-        ...prev,
-        isLoading: false,
-        detectedAt: Date.now(),
-        error: err instanceof Error ? err.message : 'Unable to detect IP addresses.',
-      }));
-    }
-  }, [isNativePluginReady, nativeWifiLink, networkInterfaces]);
-
-  useEffect(() => {
-    void refreshDirectIp();
-  }, [refreshDirectIp]);
 
   // Create a new paired SFTP session on Express relay
   const createSession = useCallback(
@@ -2105,6 +2101,7 @@ export default function App() {
       let diskStream: DiskWritableStream | null = null;
       try {
         if (triggerBrowserSave && estimatedTotal > DISK_STREAM_THRESHOLD_BYTES) {
+          const { tryOpenDiskSaveStream } = await import('./lib/p2pShare');
           const diskAttempt = await tryOpenDiskSaveStream(fileName);
           if (diskAttempt.cancelled) {
             return;
@@ -3266,6 +3263,7 @@ export default function App() {
       setShareUploadStage('Generating AES-256-GCM key locally…');
 
       try {
+        const p2pShare = await import('./lib/p2pShare');
         const { expiresInMinutes, maxDownloads, passphrase } = options;
         const { key: fileKey, keyBase64Url } = await generateGlobalShareKey();
 
@@ -3473,7 +3471,7 @@ export default function App() {
 
           setGlobalShares((prev) => [record, ...prev]);
 
-          const host = new P2PShareHost({
+          const host = new p2pShare.P2PShareHost({
             shareId,
             hostToken: deleteToken,
             shareType: options.shareType,
@@ -3544,7 +3542,7 @@ export default function App() {
             ? createdAt + expiresInMinutes * 60_000
             : null;
 
-        const serverlessHost = new ServerlessP2PHost({
+        const serverlessHost = new p2pShare.ServerlessP2PHost({
           shareType: options.shareType,
           file: options.shareType === 'file' ? options.file : undefined,
           sha256,
@@ -3570,7 +3568,7 @@ export default function App() {
           },
         });
         const sdpOffer = await serverlessHost.prepareOffer();
-        const encodedPayload = await encodeServerlessSharePayload({
+        const encodedPayload = await p2pShare.encodeServerlessSharePayload({
           v: 1,
           mode: 'serverless-p2p',
           shareId,
@@ -4163,6 +4161,7 @@ export default function App() {
 
         const { shareId, deleteToken } = parsedCreate.data;
 
+        const { P2PShareHost } = await import('./lib/p2pShare');
         const host = new P2PShareHost({
           shareId,
           hostToken: deleteToken,
@@ -4263,6 +4262,7 @@ export default function App() {
       };
 
       try {
+        const p2pShare = await import('./lib/p2pShare');
         const aesKey = await importGlobalShareKey(offer.keyBase64Url);
         let avgSpeed = 0;
 
@@ -4270,14 +4270,14 @@ export default function App() {
           const single = offer.files[0];
           let writableStream: DiskWritableStream | null = null;
           if (single.size > DISK_STREAM_THRESHOLD_BYTES) {
-            const diskAttempt = await tryOpenDiskSaveStream(single.name);
+            const diskAttempt = await p2pShare.tryOpenDiskSaveStream(single.name);
             if (diskAttempt.cancelled) {
               throw new Error('Save dialog cancelled.');
             }
             writableStream = diskAttempt.stream;
           }
 
-          const result = await downloadFileViaP2P({
+          const result = await p2pShare.downloadFileViaP2P({
             shareId: offer.shareId,
             aesKey,
             expectedName: single.name,
@@ -4314,7 +4314,7 @@ export default function App() {
             triggerSaveBlob(result.blob, single.name);
           }
         } else {
-          const batchResult = await downloadFolderSelectionViaP2P({
+          const batchResult = await p2pShare.downloadFolderSelectionViaP2P({
             shareId: offer.shareId,
             aesKey,
             selectedEntries: offer.files,
@@ -4447,6 +4447,7 @@ export default function App() {
     }
     setIsBeamingNfcDrop(true);
     try {
+      const { P2PShareHost } = await import('./lib/p2pShare');
       const isSingle = dropSelectedFiles.length === 1;
       const shareType = isSingle ? 'file' : 'folder';
       const { key: aesKey, keyBase64Url } = await generateGlobalShareKey();
@@ -4625,6 +4626,7 @@ export default function App() {
       }
       let resolvedShareId = parsed.shareId;
       if (parsed.serverlessPayloadEncoded) {
+        const { decodeServerlessSharePayload } = await import('./lib/p2pShare');
         const decoded = await decodeServerlessSharePayload(parsed.serverlessPayloadEncoded);
         if (!decoded) {
           throw new Error(
@@ -4776,16 +4778,22 @@ export default function App() {
   // Dedicated Recipient View when opening a Global Share Link (?share=<id>#k=<key>)
   if (activeShareView) {
     return (
-      <GlobalShareReceiver
-        shareId={activeShareView.shareId}
-        fragmentKey={activeShareView.fragmentKey}
-        serverlessPayloadEncoded={activeShareView.serverlessPayloadEncoded}
-        theme={theme}
-        speedUnit={speedUnit}
-        onChangeSpeedUnit={setSpeedUnit}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-        onExitShareView={handleExitShareView}
-      />
+      <Suspense
+        fallback={
+          <div className="p-6 text-sm text-[var(--md-on-surface-variant)]">Loading share…</div>
+        }
+      >
+        <GlobalShareReceiver
+          shareId={activeShareView.shareId}
+          fragmentKey={activeShareView.fragmentKey}
+          serverlessPayloadEncoded={activeShareView.serverlessPayloadEncoded}
+          theme={theme}
+          speedUnit={speedUnit}
+          onChangeSpeedUnit={setSpeedUnit}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          onExitShareView={handleExitShareView}
+        />
+      </Suspense>
     );
   }
 
@@ -5024,6 +5032,16 @@ export default function App() {
 
         {/* Scrollable Workspace Body (padded above fixed mobile bottom nav) */}
         <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-8 py-6 pb-mobile-nav-safe lg:pb-10 space-y-6 min-w-0 overflow-x-hidden">
+          <Suspense
+            fallback={
+              <div
+                role="status"
+                className="m3-surface rounded-3xl p-5 text-sm text-[var(--md-on-surface-variant)]"
+              >
+                Loading section…
+              </div>
+            }
+          >
           {/* Relay Unreachable Prompt (shown only when relay is explicitly configured or native SFTP plugin is absent) */}
           {isNativeApp && serverReachable === false && (!isNativePluginReady || Boolean(serverBaseUrl)) && (
             <div
@@ -5058,6 +5076,7 @@ export default function App() {
           {/* Wi-Fi 5+ Lockout Alert Banner whenever active radio < 802.11ac */}
           <WifiGateBanner
             profile={wifiProfile}
+            profileEstimated={!isNativePluginReady}
             onSwitchToCompliant={() => setWifiStandardId('802.11ax')}
             onOpenRadioSettings={() => setActiveNav('security')}
           />
@@ -5137,25 +5156,31 @@ export default function App() {
               </section>
 
               {/* Hero Real-Time Transfer Dashboard */}
-              <TransferDashboard
-                queue={queue}
-                activeUpload={activeItem}
-                activeDownload={activeDownload}
-                currentUploadMBps={currentUploadMBps}
-                currentDownloadMBps={currentDownloadMBps}
-                overallEtaSeconds={overallEtaSeconds}
-                wifiProfile={wifiProfile}
-                fusionProfile={fusionProfile}
-                proximityMode={proximityMode}
-                speedUnit={speedUnit}
-                hasDownloadableFiles={hasDownloadableFiles}
-                hasTransferDestination={hasTransferDestinationRef.current}
-                onStartQueuedTransfers={handleStartQueuedTransfers}
-                onToggleTurboFusion={handleToggleTurboFusion}
-                onChangeProximityMode={handleChangeProximityMode}
-                onRunDuplexDemo={handleRunDuplexDemo}
-                onPullLatestToDesktop={handlePullLatestToDesktop}
-              />
+              <Suspense
+                fallback={
+                  <div className="m3-surface rounded-3xl p-5">Loading transfers…</div>
+                }
+              >
+                <TransferDashboard
+                  queue={queue}
+                  activeUpload={activeItem}
+                  activeDownload={activeDownload}
+                  currentUploadMBps={currentUploadMBps}
+                  currentDownloadMBps={currentDownloadMBps}
+                  overallEtaSeconds={overallEtaSeconds}
+                  wifiProfile={wifiProfile}
+                  fusionProfile={fusionProfile}
+                  proximityMode={proximityMode}
+                  speedUnit={speedUnit}
+                  hasDownloadableFiles={hasDownloadableFiles}
+                  hasTransferDestination={hasTransferDestinationRef.current}
+                  onStartQueuedTransfers={handleStartQueuedTransfers}
+                  onToggleTurboFusion={handleToggleTurboFusion}
+                  onChangeProximityMode={handleChangeProximityMode}
+                  onRunDuplexDemo={handleRunDuplexDemo}
+                  onPullLatestToDesktop={handlePullLatestToDesktop}
+                />
+              </Suspense>
 
               {/* Compact Drag-and-Drop Zone */}
               <section
@@ -5482,6 +5507,8 @@ export default function App() {
                   onOpenShareLinkOrCode={handleOpenShareLinkOrCode}
                   directIpSnapshot={directIpSnapshot}
                   onRefreshDirectIp={() => void refreshDirectIp()}
+                  publicIpLookupEnabled={publicIpLookupEnabled}
+                  onTogglePublicIpLookup={handleTogglePublicIpLookup}
                   directSftpPort={localSftpServer?.port || directSftpConfig.port || 2222}
                   directSftpUsername={
                     localSftpServer?.username || directSftpConfig.username || 'vela'
@@ -5632,24 +5659,29 @@ export default function App() {
               }}
               directIpSnapshot={directIpSnapshot}
               onRefreshDirectIp={() => void refreshDirectIp()}
+              publicIpLookupEnabled={publicIpLookupEnabled}
+              onTogglePublicIpLookup={handleTogglePublicIpLookup}
             />
           )}
+          </Suspense>
         </main>
       </div>
 
       {/* Live Loopback Direct P2P Receiver Modal (keeps sender P2PShareHost mounted & seeding!) */}
       {previewShareModal && (
-        <GlobalShareReceiver
-          mode="modal"
-          shareId={previewShareModal.shareId}
-          fragmentKey={previewShareModal.fragmentKey}
-          serverlessPayloadEncoded={previewShareModal.serverlessPayloadEncoded}
-          theme={theme}
-          speedUnit={speedUnit}
-          onChangeSpeedUnit={setSpeedUnit}
-          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-          onExitShareView={() => setPreviewShareModal(null)}
-        />
+        <Suspense fallback={null}>
+          <GlobalShareReceiver
+            mode="modal"
+            shareId={previewShareModal.shareId}
+            fragmentKey={previewShareModal.fragmentKey}
+            serverlessPayloadEncoded={previewShareModal.serverlessPayloadEncoded}
+            theme={theme}
+            speedUnit={speedUnit}
+            onChangeSpeedUnit={setSpeedUnit}
+            onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            onExitShareView={() => setPreviewShareModal(null)}
+          />
+        </Suspense>
       )}
 
       {/* Global Incoming Vela Drop Push Prompt (visible from any page when another Vela user beams files) */}

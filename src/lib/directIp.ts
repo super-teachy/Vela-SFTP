@@ -100,7 +100,10 @@ function parseCandidateString(raw: string): { ip: string; type: string } | null 
   return { ip, type };
 }
 
-async function gatherWebRtcIps(timeoutMs = 2600): Promise<WebRtcGatheredIps> {
+async function gatherWebRtcIps(
+  timeoutMs = 2600,
+  includePublicIpLookup = false
+): Promise<WebRtcGatheredIps> {
   const result: WebRtcGatheredIps = {
     lanIpv4: null,
     publicIpv4: null,
@@ -114,10 +117,12 @@ async function gatherWebRtcIps(timeoutMs = 2600): Promise<WebRtcGatheredIps> {
   let pc: RTCPeerConnection | null = null;
   try {
     pc = new RTCPeerConnection({
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-      ],
+      iceServers: includePublicIpLookup
+        ? [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' },
+          ]
+        : [],
     });
     pc.createDataChannel('vela-ip-probe');
 
@@ -211,6 +216,7 @@ export async function detectDirectIpSnapshot(options?: {
   nativeWifiLink?: WifiLinkInfo | null;
   isNativePluginReady?: boolean;
   networkInterfaces?: NetworkInterfaceSummary[];
+  includePublicIpLookup?: boolean;
 }): Promise<DirectIpSnapshot> {
   let wifiLink = options?.nativeWifiLink ?? null;
   const nativeReady = options?.isNativePluginReady ?? isVelaNativeAvailable();
@@ -233,11 +239,13 @@ export async function detectDirectIpSnapshot(options?: {
     }
   }
 
-  // 2. Run WebRTC ICE STUN gathering + ipify fallback in parallel
+  const includePublicIpLookup = options?.includePublicIpLookup ?? false;
+
+  // 2. Public IP lookup is opt-in because it contacts third-party STUN and ipify services.
   const [webrtcIps, ipifyV4Fallback, ipifyV6Fallback] = await Promise.all([
-    gatherWebRtcIps(),
-    fetchIpifyAddress('https://api.ipify.org?format=json'),
-    fetchIpifyAddress('https://api6.ipify.org?format=json'),
+    gatherWebRtcIps(2600, includePublicIpLookup),
+    includePublicIpLookup ? fetchIpifyAddress('https://api.ipify.org?format=json') : null,
+    includePublicIpLookup ? fetchIpifyAddress('https://api6.ipify.org?format=json') : null,
   ]);
 
   if (!lanIpv4 && webrtcIps.lanIpv4) {

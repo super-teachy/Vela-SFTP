@@ -1,0 +1,3 @@
+export const P2P_CHUNK_SIZE_BYTES = 48 * 1024;
+export const MAX_EAGER_SHA256_BYTES = 200 * 1024 * 1024;
+export const DISK_STREAM_THRESHOLD_BYTES = 256 * 1024 * 1024;

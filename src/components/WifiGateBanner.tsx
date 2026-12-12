@@ -4,16 +4,29 @@ import type { WifiRadioProfile } from '../types/transfer';
 
 interface WifiGateBannerProps {
   profile: WifiRadioProfile;
+  profileEstimated: boolean;
   onSwitchToCompliant: () => void;
   onOpenRadioSettings: () => void;
 }
 
 export const WifiGateBanner: React.FC<WifiGateBannerProps> = ({
   profile,
+  profileEstimated,
   onSwitchToCompliant,
   onOpenRadioSettings,
 }) => {
-  if (profile.compliant) return null;
+  if (profile.compliant) {
+    if (!profileEstimated) return null;
+    return (
+      <div
+        role="status"
+        className="rounded-2xl px-4 py-3 border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] text-xs text-[var(--md-on-surface-variant)]"
+      >
+        Browser Wi-Fi profile is an estimate based on available network hints; it does not verify
+        your actual Wi-Fi standard.
+      </div>
+    );
+  }
 
   return (
     <div
@@ -27,11 +40,14 @@ export const WifiGateBanner: React.FC<WifiGateBannerProps> = ({
           </div>
           <div>
             <h2 className="text-sm sm:text-base font-semibold leading-snug">
-              Transfer Locked — {profile.generationLabel} ({profile.ieeeLabel}) Not Supported
+              {profileEstimated ? 'Transfer Profile Not Allowed' : 'Transfer Locked'} —{' '}
+              {profile.generationLabel} ({profile.ieeeLabel})
             </h2>
             <p className="text-xs sm:text-sm opacity-90 mt-1 max-w-2xl leading-relaxed">
-              {profile.blockReason} All active SFTP uploads are paused and server chunk ingestion is
-              rejected until a Wi-Fi 5 (IEEE 802.11ac) or newer 5 GHz / 6 GHz link is active.
+              {profile.blockReason}{' '}
+              {profileEstimated
+                ? 'This browser profile is estimated from network hints and cannot verify the actual Wi-Fi standard.'
+                : 'Transfers are blocked by the selected/native link profile until a Wi-Fi 5 (IEEE 802.11ac) or newer link is active.'}
             </p>
           </div>
         </div>
@@ -43,7 +59,7 @@ export const WifiGateBanner: React.FC<WifiGateBannerProps> = ({
             className="min-h-[44px] px-4 py-2 rounded-full bg-[var(--md-error)] text-white text-xs sm:text-sm font-medium hover:opacity-90 active:scale-[0.98] transition whitespace-nowrap inline-flex items-center gap-2 cursor-pointer"
           >
             <Wifi className="w-4 h-4" aria-hidden="true" />
-            Switch to Wi-Fi 6
+            Select Wi-Fi 6 profile
           </button>
           <button
             type="button"

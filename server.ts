@@ -9,6 +9,7 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
 import { pruneStaleChunkDirectories } from './src/server/chunkStorage';
+import { canReserveRelayStorage, getRelayFileReservationBytes } from './src/server/relayQuota';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21,9 +22,18 @@ const ALLOWED_WIFI_STANDARDS = new Set(['ethernet', '802.11ac', '802.11ax', '802
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_SESSIONS = 40;
+const DEFAULT_RELAY_STORAGE_LIMIT_BYTES = 20 * 1024 ** 3;
+const configuredRelayStorageLimit = process.env.VELA_MAX_RELAY_STORAGE_BYTES;
+const MAX_RELAY_STORAGE_BYTES =
+  configuredRelayStorageLimit === undefined
+    ? DEFAULT_RELAY_STORAGE_LIMIT_BYTES
+    : Number(configuredRelayStorageLimit);
+if (!Number.isSafeInteger(MAX_RELAY_STORAGE_BYTES) || MAX_RELAY_STORAGE_BYTES <= 0) {
+  throw new Error('VELA_MAX_RELAY_STORAGE_BYTES must be a positive safe integer.');
+}
 const MAX_P2P_FOLDER_FILES = 100_000;
 const MAX_ENCRYPTED_MANIFEST_CHARS = 5_000_000;
-const MAX_CHUNK_BYTES = 5 * 1024 * 1024; // 5 MB per individual encrypted transport chunk (supports 2 MB Turbo frames; total file size has no limit)
+const MAX_CHUNK_BYTES = 5 * 1024 * 1024; // 5 MB per individual encrypted transport chunk
 const CHUNK_STORAGE_ROOT = path.join(os.tmpdir(), 'vela-sftp-chunks');
 const DISCOVERY_TTL_MS = 25 * 1000; // 25s heartbeat expiration
 const MAX_DISCOVERY_DEVICES = 80;
@@ -64,6 +74,9 @@ interface TransferFileRecord {
   completedAt: number | null;
   chunks: Map<number, StoredChunk>;
   bytesStored: number;
+  reservedBytes: number;
+  pendingBytes: number;
+  writingChunks: Set<number>;
 }
 
 interface TransferSession {
@@ -119,6 +132,7 @@ interface GlobalShareEntry {
   sha256: string;
   cipher: string;
   passphraseProtected: boolean;
+  passwordOnly: boolean;
   pbkdf2Iterations: number;
   pbkdf2SaltBase64: string | null;
   wrappedKeyBase64: string | null;
@@ -133,16 +147,32 @@ interface GlobalShareEntry {
   peers: Map<string, WebSocket>;
 }
 
+interface RestSignalEvent {
+  id: number;
+  target: string;
+  payload: Record<string, unknown>;
+}
+
+interface RestSignalRoom {
+  expiresAt: number;
+  nextEventId: number;
+  events: RestSignalEvent[];
+  peerIds: Set<string>;
+  hostOnline: boolean;
+}
+
 const sessions = new Map<string, TransferSession>();
 const globalShares = new Map<string, GlobalShareEntry>();
+const signalRooms = new Map<string, RestSignalRoom>();
 const joinAttempts = new Map<string, { count: number; resetAt: number }>();
 const announceAttempts = new Map<string, { count: number; resetAt: number }>();
 const shareAttempts = new Map<string, { count: number; resetAt: number }>();
 const exportAttempts = new Map<string, { count: number; resetAt: number }>();
+const signalAttempts = new Map<string, { count: number; resetAt: number }>();
 const discoveredDevices = new Map<string, DiscoveredBeacon>();
-let totalStoredBytes = 0;
+let totalReservedBytes = 0;
 
-// Ensure OS temporary chunk directory exists for unlimited-size local SFTP relay transfers
+// Ensure OS temporary chunk directory exists for paired-session relay transfers
 try {
   fs.mkdirSync(CHUNK_STORAGE_ROOT, { recursive: true });
 } catch {
@@ -341,7 +371,7 @@ function evictSession(code: string): void {
   const session = sessions.get(code);
   if (!session) return;
   for (const file of session.files.values()) {
-    totalStoredBytes = Math.max(0, totalStoredBytes - file.bytesStored);
+    totalReservedBytes = Math.max(0, totalReservedBytes - file.reservedBytes);
   }
   sessions.delete(code);
   const sessionDir = path.join(CHUNK_STORAGE_ROOT, code);
@@ -375,9 +405,19 @@ function safeWsSend(ws: WebSocket | null | undefined, payload: Record<string, un
   }
 }
 
+function queueRestSignal(
+  room: RestSignalRoom,
+  target: string,
+  payload: Record<string, unknown>,
+): void {
+  room.events.push({ id: room.nextEventId++, target, payload });
+  if (room.events.length > 1024) room.events.splice(0, room.events.length - 1024);
+}
+
 function evictGlobalShare(shareId: string, reason: 'revoked' | 'expired' | 'exhausted' = 'expired'): void {
   const share = globalShares.get(shareId);
   if (!share) return;
+  signalRooms.delete(shareId);
   safeWsSend(share.hostSocket, { type: 'share:closed', shareId, reason });
   for (const peerWs of share.peers.values()) {
     safeWsSend(peerWs, { type: 'share:closed', shareId, reason });
@@ -398,6 +438,9 @@ function isShareExpired(share: GlobalShareEntry, now = Date.now()): boolean {
 
 function pruneExpiredGlobalShares(): void {
   const now = Date.now();
+  for (const [id, room] of signalRooms) {
+    if (room.expiresAt <= now) signalRooms.delete(id);
+  }
   for (const [id, share] of globalShares.entries()) {
     const exhausted = share.maxDownloads > 0 && share.downloadCount >= share.maxDownloads;
     if (isShareExpired(share, now)) {
@@ -431,6 +474,18 @@ function checkShareRateLimit(ip: string): boolean {
   if (entry.count >= 40) {
     return false;
   }
+  entry.count += 1;
+  return true;
+}
+
+function checkSignalRateLimit(key: string): boolean {
+  const now = Date.now();
+  const entry = signalAttempts.get(key);
+  if (!entry || now > entry.resetAt) {
+    signalAttempts.set(key, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (entry.count >= 600) return false;
   entry.count += 1;
   return true;
 }
@@ -723,9 +778,9 @@ function collectExportableAppFiles(): Array<{ name: string; data: Buffer; mtime:
 }
 
 async function startServer(): Promise<void> {
-  const removedChunkDirectories = await pruneStaleChunkDirectories(CHUNK_STORAGE_ROOT, SESSION_TTL_MS);
+  const removedChunkDirectories = await pruneStaleChunkDirectories(CHUNK_STORAGE_ROOT, 0);
   if (removedChunkDirectories > 0) {
-    console.info(`Removed ${removedChunkDirectories} stale SFTP chunk-storage director${removedChunkDirectories === 1 ? 'y' : 'ies'}.`);
+    console.info(`Removed ${removedChunkDirectories} orphaned SFTP chunk-storage director${removedChunkDirectories === 1 ? 'y' : 'ies'}.`);
   }
 
   const app = express();
@@ -740,6 +795,7 @@ async function startServer(): Promise<void> {
     if (origin) {
       const isCapacitorOrLocal =
         origin === 'https://localhost' ||
+        origin === 'https://super-teachy.github.io' ||
         origin === 'http://localhost' ||
         origin.startsWith('http://localhost:') ||
         origin.startsWith('https://localhost:') ||
@@ -753,7 +809,7 @@ async function startServer(): Promise<void> {
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Content-Type, Authorization, X-Wifi-Standard, X-Chunk-IV, X-Turbo-Streams, X-Delete-Token'
+          'Content-Type, Authorization, X-Wifi-Standard, X-Chunk-IV, X-Turbo-Streams, X-Delete-Token, X-Host-Token, X-Peer-Id'
         );
         res.setHeader('Access-Control-Expose-Headers', 'X-Chunk-IV, X-Probe-Bytes');
         if (req.method === 'OPTIONS') {
@@ -780,7 +836,7 @@ async function startServer(): Promise<void> {
       console.error('Could not prune stale SFTP chunk storage:', error);
     });
     const now = Date.now();
-    for (const map of [joinAttempts, announceAttempts, shareAttempts, exportAttempts]) {
+    for (const map of [joinAttempts, announceAttempts, shareAttempts, exportAttempts, signalAttempts]) {
       for (const [key, entry] of map.entries()) {
         if (now > entry.resetAt) map.delete(key);
       }
@@ -1083,7 +1139,7 @@ async function startServer(): Promise<void> {
     const size = Number(req.body?.size);
     const totalChunks = Number(req.body?.totalChunks);
 
-    if (!Number.isFinite(size) || size < 0) {
+    if (!Number.isSafeInteger(size) || size < 0) {
       res.status(400).json({
         error: 'INVALID_FILE_SIZE',
         message: 'Invalid file size.',
@@ -1091,8 +1147,21 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    if (!Number.isInteger(totalChunks) || totalChunks < 1) {
+    if (!Number.isSafeInteger(totalChunks) || totalChunks < 1) {
       res.status(400).json({ error: 'INVALID_CHUNK_COUNT', message: 'Invalid chunk count.' });
+      return;
+    }
+
+    const reservedBytes = getRelayFileReservationBytes(size, totalChunks);
+    if (reservedBytes === null) {
+      res.status(400).json({ error: 'INVALID_FILE_SIZE', message: 'File size is too large.' });
+      return;
+    }
+    if (!canReserveRelayStorage(totalReservedBytes, reservedBytes, MAX_RELAY_STORAGE_BYTES)) {
+      res.status(507).json({
+        error: 'STORAGE_QUOTA_EXCEEDED',
+        message: 'The relay has reached its temporary storage limit. Try again after other transfers expire or are deleted.',
+      });
       return;
     }
 
@@ -1112,8 +1181,12 @@ async function startServer(): Promise<void> {
       completedAt: null,
       chunks: new Map(),
       bytesStored: 0,
+      reservedBytes,
+      pendingBytes: 0,
+      writingChunks: new Set(),
     };
 
+    totalReservedBytes += reservedBytes;
     session.files.set(fileId, record);
     res.status(201).json({
       fileId,
@@ -1157,6 +1230,27 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (file.writingChunks.has(chunkIndex)) {
+        res.status(409).json({
+          error: 'CHUNK_WRITE_IN_PROGRESS',
+          message: 'This chunk is already being stored. Retry after the current upload finishes.',
+        });
+        return;
+      }
+
+      const existing = file.chunks.get(chunkIndex);
+      const deltaBytes = bodyBuffer.length - (existing ? existing.byteLength : 0);
+      const pendingIncrease = Math.max(0, deltaBytes);
+      if (file.bytesStored + file.pendingBytes + deltaBytes > file.reservedBytes) {
+        res.status(413).json({
+          error: 'FILE_STORAGE_LIMIT_EXCEEDED',
+          message: 'Encrypted chunk data exceeds the registered file size.',
+        });
+        return;
+      }
+
+      file.writingChunks.add(chunkIndex);
+      file.pendingBytes += pendingIncrease;
       const fileDir = path.join(CHUNK_STORAGE_ROOT, session.code, file.id);
       const chunkPath = path.join(fileDir, `${chunkIndex}.bin`);
 
@@ -1167,6 +1261,8 @@ async function startServer(): Promise<void> {
         const now = new Date();
         await fs.promises.utimes(sessionDir, now, now);
       } catch {
+        file.pendingBytes -= pendingIncrease;
+        file.writingChunks.delete(chunkIndex);
         res.status(507).json({
           error: 'STORAGE_WRITE_FAILED',
           message: 'Could not write encrypted chunk to temporary local relay storage.',
@@ -1174,8 +1270,13 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const existing = file.chunks.get(chunkIndex);
-      const deltaBytes = bodyBuffer.length - (existing ? existing.byteLength : 0);
+      file.pendingBytes -= pendingIncrease;
+      file.writingChunks.delete(chunkIndex);
+      if (session.files.get(file.id) !== file) {
+        await fs.promises.rm(fileDir, { recursive: true, force: true });
+        res.status(404).json({ error: 'FILE_NOT_FOUND', message: 'Transfer file record was removed.' });
+        return;
+      }
 
       file.chunks.set(chunkIndex, {
         ivBase64,
@@ -1184,7 +1285,6 @@ async function startServer(): Promise<void> {
         receivedAt: Date.now(),
       });
       file.bytesStored += deltaBytes;
-      totalStoredBytes += deltaBytes;
       file.receivedChunks = file.chunks.size;
       if (file.receivedChunks === file.totalChunks) {
         file.completedAt = Date.now();
@@ -1243,7 +1343,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    totalStoredBytes = Math.max(0, totalStoredBytes - file.bytesStored);
+    totalReservedBytes = Math.max(0, totalReservedBytes - file.reservedBytes);
     session.files.delete(fileId);
     const fileDir = path.join(CHUNK_STORAGE_ROOT, session.code, fileId);
     void fs.promises.rm(fileDir, { recursive: true, force: true }).catch((error) => {
@@ -1257,7 +1357,7 @@ async function startServer(): Promise<void> {
   // and ephemeral WebRTC SDP/ICE signaling messages pass through /ws/signal.
 
   // Register a new Direct P2P Global Share room (no size limit — any file or folder size; 0 bytes uploaded to server)
-  app.post('/api/shares', requireWifi5OrAbove, (req, res) => {
+  app.post(['/api/shares', '/api/signal/create'], requireWifi5OrAbove, (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (!checkShareRateLimit(clientIp)) {
       res.status(429).json({
@@ -1331,6 +1431,7 @@ async function startServer(): Promise<void> {
         : 5;
 
     const passphraseProtected = Boolean(req.body?.passphraseProtected);
+    const passwordOnly = Boolean(req.body?.passwordOnly);
     const b64Regex = /^[A-Za-z0-9+/=]{12,256}$/;
 
     if (shareType === 'folder' && !passphraseProtected) {
@@ -1401,7 +1502,7 @@ async function startServer(): Promise<void> {
     let shareId = '';
     for (let attempt = 0; attempt < 16; attempt++) {
       let candidate = '';
-      for (let i = 0; i < 7; i++) {
+      for (let i = 0; i < 6; i++) {
         candidate += SHORT_SHARE_ALPHABET[crypto.randomInt(0, SHORT_SHARE_ALPHABET.length)];
       }
       if (!globalShares.has(candidate)) {
@@ -1410,7 +1511,12 @@ async function startServer(): Promise<void> {
       }
     }
     if (!shareId) {
-      shareId = crypto.randomBytes(6).toString('base64url');
+      do {
+        shareId = '';
+        for (let i = 0; i < 6; i++) {
+          shareId += SHORT_SHARE_ALPHABET[crypto.randomInt(0, SHORT_SHARE_ALPHABET.length)];
+        }
+      } while (globalShares.has(shareId));
     }
     const deleteToken = crypto.randomBytes(32).toString('hex');
 
@@ -1430,9 +1536,10 @@ async function startServer(): Promise<void> {
       sha256: sanitizeDisplayName(req.body?.sha256, ''),
       cipher:
         shareType === 'folder'
-          ? 'AES-256-GCM + PBKDF2-310k + WebRTC DTLS'
+          ? 'AES-256-GCM + PBKDF2-600k + WebRTC DTLS'
           : 'AES-256-GCM + WebRTC DTLS',
       passphraseProtected,
+      passwordOnly,
       pbkdf2Iterations,
       pbkdf2SaltBase64,
       wrappedKeyBase64,
@@ -1448,6 +1555,13 @@ async function startServer(): Promise<void> {
     };
 
     globalShares.set(shareId, entry);
+    signalRooms.set(shareId, {
+      expiresAt: now + SESSION_TTL_MS,
+      nextEventId: 1,
+      events: [],
+      peerIds: new Set(),
+      hostOnline: false,
+    });
 
     res.status(201).json({
       shareId,
@@ -1461,6 +1575,7 @@ async function startServer(): Promise<void> {
       maxDownloads: entry.maxDownloads,
       expiresAt: entry.expiresAt,
       passphraseProtected: entry.passphraseProtected,
+      passwordOnly: entry.passwordOnly,
       pbkdf2Iterations: entry.pbkdf2Iterations,
       transport: 'webrtc-p2p',
     });
@@ -1498,7 +1613,10 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const senderOnline = Boolean(share.hostSocket && share.hostSocket.readyState === WebSocket.OPEN);
+    const senderOnline = Boolean(
+      (share.hostSocket && share.hostSocket.readyState === WebSocket.OPEN) ||
+        signalRooms.get(shareId)?.hostOnline
+    );
 
     res.setHeader('Cache-Control', 'no-store');
     res.status(200).json({
@@ -1514,8 +1632,9 @@ async function startServer(): Promise<void> {
       cipher: share.cipher,
       transport: 'webrtc-p2p',
       senderOnline,
-      activePeers: share.peers.size,
+      activePeers: Math.max(share.peers.size, signalRooms.get(shareId)?.peerIds.size ?? 0),
       passphraseProtected: share.passphraseProtected,
+      passwordOnly: share.passwordOnly,
       pbkdf2Iterations: share.pbkdf2Iterations,
       pbkdf2SaltBase64: share.pbkdf2SaltBase64,
       wrappedKeyBase64: share.wrappedKeyBase64,
@@ -1529,12 +1648,190 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.get('/api/signal/:shareId', (req, res) => {
+    const shareId = String(req.params.shareId || '').trim();
+    const requestKey = `${req.ip || 'unknown'}:${shareId}`;
+    if (!checkSignalRateLimit(requestKey)) {
+      res.status(429).json({ error: 'RATE_LIMITED', message: 'Too many signaling polls.' });
+      return;
+    }
+    const share = globalShares.get(shareId);
+    const room = signalRooms.get(shareId);
+    if (!share || !room || room.expiresAt <= Date.now()) {
+      res.status(404).json({ error: 'SIGNAL_ROOM_EXPIRED', message: 'Signaling room not found or expired.' });
+      return;
+    }
+
+    const hostToken = String(req.header('x-host-token') || '').trim();
+    const peerId = String(req.header('x-peer-id') || '').trim();
+    const isHost = hostToken && timingSafeStringMatch(share.deleteToken, hostToken);
+    const isPeer = peerId && room.peerIds.has(peerId);
+    if (!isHost && !isPeer) {
+      res.status(401).json({ error: 'UNAUTHORIZED', message: 'A valid host or peer signaling token is required.' });
+      return;
+    }
+
+    const sinceRaw = Number(req.query.since ?? 0);
+    const since = Number.isSafeInteger(sinceRaw) && sinceRaw >= 0 ? sinceRaw : 0;
+    room.expiresAt = Date.now() + SESSION_TTL_MS;
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      events: room.events.filter((event) => event.id > since && event.target === (isHost ? 'host' : peerId)),
+      cursor: room.nextEventId - 1,
+      expiresAt: room.expiresAt,
+    });
+  });
+
+  app.post('/api/signal/:shareId', (req, res) => {
+    const shareId = String(req.params.shareId || '').trim();
+    const requestKey = `${req.ip || 'unknown'}:${shareId}`;
+    if (!checkSignalRateLimit(requestKey)) {
+      res.status(429).json({ error: 'RATE_LIMITED', message: 'Too many signaling requests.' });
+      return;
+    }
+    if (Buffer.byteLength(JSON.stringify(req.body ?? {}), 'utf8') > WS_MAX_SIGNAL_PAYLOAD) {
+      res.status(413).json({ error: 'SIGNAL_TOO_LARGE', message: 'Signaling payload exceeds 64 KB.' });
+      return;
+    }
+    const share = globalShares.get(shareId);
+    const room = signalRooms.get(shareId);
+    if (!share || !room || room.expiresAt <= Date.now()) {
+      res.status(404).json({ error: 'SIGNAL_ROOM_EXPIRED', message: 'Signaling room not found or expired.' });
+      return;
+    }
+
+    const type = typeof req.body?.type === 'string' ? req.body.type : '';
+    const hostToken = String(req.header('x-host-token') || '').trim();
+    const peerId = String(req.header('x-peer-id') || '').trim();
+    const isHost = hostToken && timingSafeStringMatch(share.deleteToken, hostToken);
+    const isPeer = peerId && room.peerIds.has(peerId);
+    const now = Date.now();
+    room.expiresAt = now + SESSION_TTL_MS;
+
+    if (type === 'ping') {
+      res.status(200).json({ response: { type: 'pong', ts: now } });
+      return;
+    }
+
+    if (type === 'host:register') {
+      if (!isHost) {
+        res.status(401).json({ error: 'UNAUTHORIZED', message: 'Invalid sender host token.' });
+        return;
+      }
+      room.hostOnline = true;
+      for (const waitingPeerId of room.peerIds) {
+        queueRestSignal(room, 'host', { type: 'peer:joined', shareId, peerId: waitingPeerId });
+        queueRestSignal(room, waitingPeerId, { type: 'host:online', shareId });
+      }
+      res.status(200).json({
+        response: { type: 'host:registered', shareId, activePeers: room.peerIds.size },
+      });
+      return;
+    }
+
+    if (type === 'host:unregister') {
+      if (!isHost) {
+        res.status(401).json({ error: 'UNAUTHORIZED', message: 'Invalid sender host token.' });
+        return;
+      }
+      room.hostOnline = false;
+      for (const activePeerId of room.peerIds) {
+        queueRestSignal(room, activePeerId, { type: 'host:offline', shareId });
+      }
+      res.status(200).json({ offline: true });
+      return;
+    }
+
+    if (type === 'peer:join') {
+      if (room.peerIds.size >= MAX_P2P_PEERS_PER_SHARE) {
+        res.status(429).json({ error: 'ROOM_FULL', message: 'Too many simultaneous receivers.' });
+        return;
+      }
+      const newPeerId = crypto.randomUUID();
+      room.peerIds.add(newPeerId);
+      if (room.hostOnline) {
+        queueRestSignal(room, 'host', { type: 'peer:joined', shareId, peerId: newPeerId });
+        queueRestSignal(room, newPeerId, { type: 'host:online', shareId });
+      }
+      res.status(200).json({
+        peerId: newPeerId,
+        response: { type: 'peer:welcome', shareId, peerId: newPeerId, senderOnline: room.hostOnline },
+      });
+      return;
+    }
+
+    if (isHost && type === 'signal:offer') {
+      const targetPeerId = String(req.body?.peerId || '').trim();
+      if (!room.peerIds.has(targetPeerId) || !req.body?.sdp || typeof req.body.sdp !== 'object') {
+        res.status(400).json({ error: 'INVALID_SIGNAL', message: 'Offer target or SDP is invalid.' });
+        return;
+      }
+      queueRestSignal(room, targetPeerId, { type, shareId, peerId: targetPeerId, sdp: req.body.sdp });
+      res.status(202).json({ queued: true });
+      return;
+    }
+
+    if (isHost && type === 'signal:ice') {
+      const targetPeerId = String(req.body?.peerId || '').trim();
+      if (!room.peerIds.has(targetPeerId) || !req.body?.candidate || typeof req.body.candidate !== 'object') {
+        res.status(400).json({ error: 'INVALID_SIGNAL', message: 'ICE target or candidate is invalid.' });
+        return;
+      }
+      queueRestSignal(room, targetPeerId, { type, shareId, peerId: targetPeerId, candidate: req.body.candidate });
+      res.status(202).json({ queued: true });
+      return;
+    }
+
+    if (isPeer && (type === 'signal:answer' || type === 'signal:ice')) {
+      if (type === 'signal:answer' && (!req.body?.sdp || typeof req.body.sdp !== 'object')) {
+        res.status(400).json({ error: 'INVALID_SIGNAL', message: 'SDP answer is invalid.' });
+        return;
+      }
+      if (type === 'signal:ice' && (!req.body?.candidate || typeof req.body.candidate !== 'object')) {
+        res.status(400).json({ error: 'INVALID_SIGNAL', message: 'ICE candidate is invalid.' });
+        return;
+      }
+      queueRestSignal(room, 'host', {
+        ...req.body,
+        type,
+        shareId,
+        peerId,
+      });
+      res.status(202).json({ queued: true });
+      return;
+    }
+
+    if (isPeer && type === 'signal:ice-restart') {
+      queueRestSignal(room, 'host', { type, shareId, peerId });
+      res.status(202).json({ queued: true });
+      return;
+    }
+
+    if (isPeer && type === 'peer:leave') {
+      room.peerIds.delete(peerId);
+      queueRestSignal(room, 'host', { type: 'peer:left', shareId, peerId, activePeers: room.peerIds.size });
+      res.status(200).json({ left: true });
+      return;
+    }
+
+    res.status(isHost || isPeer ? 400 : 401).json({
+      error: isHost || isPeer ? 'INVALID_SIGNAL' : 'UNAUTHORIZED',
+      message: isHost || isPeer ? 'Unsupported signaling message.' : 'Invalid signaling credentials.',
+    });
+  });
+
   // Record a completed direct P2P recipient download & enforce burn-after-reading limits
   app.post('/api/shares/:shareId/complete', (req, res) => {
     const shareId = String(req.params.shareId || '').trim();
     const share = globalShares.get(shareId);
     if (!share) {
       res.status(404).json({ error: 'SHARE_NOT_FOUND', message: 'Share not found.' });
+      return;
+    }
+
+    const providedToken = String(req.header('x-delete-token') || '').trim();
+    if (!providedToken || !timingSafeStringMatch(share.deleteToken, providedToken)) {
+      res.status(401).json({ error: 'UNAUTHORIZED', message: 'Invalid share host token.' });
       return;
     }
 
@@ -1845,6 +2142,16 @@ async function startServer(): Promise<void> {
             shareId,
             peerId: meta.peerId,
             candidate: msg.candidate,
+          });
+        }
+      }
+
+      if (type === 'signal:ice-restart' && meta.role === 'peer' && meta.shareId === shareId && meta.peerId) {
+        if (share.peers.get(meta.peerId) === ws) {
+          safeWsSend(share.hostSocket, {
+            type: 'signal:ice-restart',
+            shareId,
+            peerId: meta.peerId,
           });
         }
       }

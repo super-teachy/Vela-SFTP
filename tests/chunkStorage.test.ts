@@ -33,3 +33,13 @@ test('prunes only expired session directories and is safe when the root is missi
   assert.deepEqual((await readdir(root)).sort(), ['active-session', 'live-session']);
   assert.equal(await pruneStaleChunkDirectories(path.join(root, 'missing'), 30_000, now), 0);
 });
+
+test('removes all non-preserved session directories when the age limit is zero', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'vela-chunks-startup-test-'));
+  temporaryRoots.push(root);
+  await mkdir(path.join(root, 'orphaned'));
+  await mkdir(path.join(root, 'preserved'));
+
+  assert.equal(await pruneStaleChunkDirectories(root, 0, Date.now(), new Set(['preserved'])), 1);
+  assert.deepEqual(await readdir(root), ['preserved']);
+});

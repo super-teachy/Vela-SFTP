@@ -2,7 +2,14 @@ import { Capacitor } from '@capacitor/core';
 
 const SERVER_URL_STORAGE_KEY = 'vela-sftp-relay-url';
 const PUBLIC_RECEIVER_URL_STORAGE_KEY = 'vela-sftp-public-receiver-url';
+const TURN_CONFIG_STORAGE_KEY = 'vela-sftp-turn-config';
 export const DEFAULT_PUBLIC_RECEIVER_URL = 'https://super-teachy.github.io/Vela-SFTP/';
+
+export interface TurnServerConfig {
+  urls: string;
+  username: string;
+  credential: string;
+}
 
 export const SERVER_OFFLINE_MESSAGE =
   'Signaling server offline — configure Server URL in Settings';
@@ -162,6 +169,55 @@ export function saveServerUrl(raw: string): string {
   return normalized;
 }
 
+export function getSavedTurnServerConfig(): TurnServerConfig {
+  try {
+    const raw = localStorage.getItem(TURN_CONFIG_STORAGE_KEY);
+    if (!raw) return { urls: '', username: '', credential: '' };
+    const parsed = JSON.parse(raw) as Partial<TurnServerConfig>;
+    const urls = typeof parsed.urls === 'string' ? parsed.urls.trim() : '';
+    const username = typeof parsed.username === 'string' ? parsed.username : '';
+    const credential = typeof parsed.credential === 'string' ? parsed.credential : '';
+    if (!/^(turns?):[^\s]+$/i.test(urls)) return { urls: '', username: '', credential: '' };
+    return { urls, username, credential };
+  } catch {
+    return { urls: '', username: '', credential: '' };
+  }
+}
+
+export function saveTurnServerConfig(config: TurnServerConfig): TurnServerConfig {
+  const normalized: TurnServerConfig = {
+    urls: config.urls.trim(),
+    username: config.username.trim(),
+    credential: config.credential,
+  };
+  if (
+    (normalized.urls && !/^(turns?):[^\s]+$/i.test(normalized.urls)) ||
+    (normalized.urls && (!normalized.username || !normalized.credential))
+  ) {
+    return { urls: '', username: '', credential: '' };
+  }
+  try {
+    if (normalized.urls) localStorage.setItem(TURN_CONFIG_STORAGE_KEY, JSON.stringify(normalized));
+    else localStorage.removeItem(TURN_CONFIG_STORAGE_KEY);
+  } catch {
+    // Settings remain optional when browser storage is unavailable.
+  }
+  return normalized;
+}
+
+export function getConfiguredIceServers(): RTCIceServer[] {
+  const servers: RTCIceServer[] = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+  ];
+  const turn = getSavedTurnServerConfig();
+  if (turn.urls) {
+    servers.push({ urls: turn.urls, username: turn.username, credential: turn.credential });
+  }
+  return servers;
+}
+
 export function getEffectiveServerOrigin(): string {
   const saved = getSavedServerUrl();
   if (saved) return saved;
@@ -194,10 +250,11 @@ export function shareBaseUrl(): string {
     return explicitReceiver.endsWith('/') ? explicitReceiver : `${explicitReceiver}/`;
   }
 
-  // 2. Non-localhost Relay / Signaling Server URL if configured
+  // 2. When signaling uses a separate relay, keep receiver links on the hosted web app.
   const savedRelay = getSavedServerUrl();
   if (savedRelay && !isLocalhostUrl(savedRelay)) {
-    return `${savedRelay}/`;
+    const hostedDefault = getDefaultPublicReceiverUrl();
+    return hostedDefault.endsWith('/') ? hostedDefault : `${hostedDefault}/`;
   }
 
   // 3. On Capacitor native (or localhost/capacitor origin), NEVER emit https://localhost

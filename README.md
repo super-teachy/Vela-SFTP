@@ -34,7 +34,7 @@ Open the `android` directory in Android Studio to install or build the app. Nati
 | Paired session | The browser encrypts chunks before sending them to the session API; the recipient downloads and decrypts them. | Stores ciphertext temporarily under the operating system temp directory and holds session metadata in memory. |
 | Global Web Link / Vela Drop | File data travels over a WebRTC data channel when a peer connection can be established. | Holds in-memory share/presence metadata and relays WebRTC signaling; it is not the file-data relay for this mode. |
 
-WebRTC direct sharing uses Google STUN services for connection negotiation. The optional **Direct IP** diagnostic also uses Google STUN and ipify to discover public IP addresses, but those diagnostic lookups are opt-in. The app can still use STUN for WebRTC transfers independently of that diagnostic preference. Serverless WebRTC links embed connection metadata in the link and still require the sender to remain online.
+WebRTC direct sharing uses Google STUN services for connection negotiation. An optional TURN server can be configured locally in Settings for networks that block direct connectivity. New global links use a short share ID and a separately shared 4–12 character password/PIN; the share key is wrapped locally with PBKDF2 and is not included in the URL. Signaling messages are exchanged through the configured Vela server and expire after 30 minutes of inactivity. The optional **Direct IP** diagnostic also uses Google STUN and ipify to discover public IP addresses, but those diagnostic lookups are opt-in.
 
 ## Server configuration
 
@@ -42,9 +42,11 @@ WebRTC direct sharing uses Google STUN services for connection negotiation. The 
 - `NODE_ENV=production`: serve the Vite build from `dist/` instead of starting the Vite middleware.
 - `VITE_API_BASE_URL`: optional build-time default API/signaling server URL for the client.
 - `VITE_PUBLIC_RECEIVER_URL`: optional build-time default URL used when constructing public receiver links.
+- `VITE_API_BASE_URL`: configure this to a publicly reachable Vela server for GitHub Pages and Android builds; it hosts the share metadata and short-lived HTTP/WebSocket signaling rooms.
+- `VELA_MAX_RELAY_STORAGE_BYTES`: maximum aggregate temporary storage reserved for paired-session transfers (default `21474836480`, 20 GiB).
 - `VELA_ALLOW_ALL_CORS=true`: explicitly allows any requesting origin for CORS. Avoid enabling this on a public server unless that behavior is intended.
 
-The server's paired-session and signaled-share registries are process-local and are not persisted. A server restart invalidates those sessions and makes signaled links unavailable for new connections; an already-established direct WebRTC connection may continue. Serverless WebRTC links do not depend on the share registry, but their sender must remain online. Paired-session ciphertext is temporary and stale chunk directories are pruned after the session TTL. The service is designed as a single-process coordinator; it is not a horizontally scaled/persistent signaling service.
+The server's paired-session and signaled-share registries are process-local and are not persisted. A server restart invalidates those sessions and makes signaled links unavailable for new connections; an already-established direct WebRTC connection may continue. Paired-session ciphertext is temporary, bounded by `VELA_MAX_RELAY_STORAGE_BYTES`, and orphaned chunk directories are removed at startup; active sessions are pruned after the session TTL. The service is designed as a single-process coordinator; it is not a horizontally scaled/persistent signaling service. GitHub Pages is static hosting and does not provide API/signaling endpoints by itself, so configure a Vela server URL to create new global links from the hosted web app or Android.
 
 Browser Wi-Fi profile detection is an estimate based on available browser network hints; it does not verify the actual Wi-Fi standard. Android can report native link details when the required permissions and platform support are available.
 
@@ -52,6 +54,7 @@ Browser Wi-Fi profile detection is an estimate based on available browser networ
 
 - Session transfer chunks are encrypted on the client before being written to relay storage.
 - Global Web Link file data is sent directly over WebRTC; signaling and share metadata pass through the configured server.
+- Keep TURN credentials private; they are stored only in local browser/device storage and are not uploaded to the Vela server.
 - Public IP diagnostics make external requests to Google STUN and ipify only after the user enables the lookup.
 - Do not share SFTP credentials or bearer tokens in public links or support logs.
 - Use HTTPS/WSS for a remotely reachable production server. The development server's plain HTTP mode is intended for local development.

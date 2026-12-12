@@ -333,6 +333,12 @@ export function generateHighSecurityPassword(length = 18): string {
   return chars.join('');
 }
 
+export function generateSharePin(): string {
+  const value = new Uint32Array(1);
+  crypto.getRandomValues(value);
+  return String(value[0] % 1_000_000).padStart(6, '0');
+}
+
 async function derivePassphraseKey(
   passphrase: string,
   urlFragmentSecret: string,
@@ -340,7 +346,7 @@ async function derivePassphraseKey(
   iterations: number
 ): Promise<CryptoKey> {
   const encoder = new TextEncoder();
-  // Combine both user passphrase AND URL fragment secret so neither server nor brute-forcer alone can unlock
+  // The fragment secret is empty for new password-only links and retained for legacy links.
   const combined = encoder.encode(`${passphrase}::${urlFragmentSecret}`);
   const baseKey = await crypto.subtle.importKey('raw', combined, 'PBKDF2', false, ['deriveKey']);
   const saltBuf = salt.buffer.slice(salt.byteOffset, salt.byteOffset + salt.byteLength) as ArrayBuffer;
@@ -363,22 +369,18 @@ export async function wrapShareKeyWithPassphrase(
   passphrase: string,
   iterations = STANDARD_PBKDF2_ITERATIONS
 ): Promise<{
-  fragmentToken: string;
   pbkdf2SaltBase64: string;
   wrappedKeyBase64: string;
   wrapIvBase64: string;
   pbkdf2Iterations: number;
 }> {
-  const fragmentBytes = crypto.getRandomValues(new Uint8Array(16));
-  const fragmentToken = arrayBufferToBase64Url(fragmentBytes);
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const wrapIv = crypto.getRandomValues(new Uint8Array(12));
-  const kek = await derivePassphraseKey(passphrase, fragmentToken, salt, iterations);
+  const kek = await derivePassphraseKey(passphrase, '', salt, iterations);
   const rawFileKey = await crypto.subtle.exportKey('raw', fileKey);
   const wrapped = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: wrapIv }, kek, rawFileKey);
 
   return {
-    fragmentToken,
     pbkdf2SaltBase64: arrayBufferToBase64(salt),
     wrappedKeyBase64: arrayBufferToBase64(wrapped),
     wrapIvBase64: arrayBufferToBase64(wrapIv),

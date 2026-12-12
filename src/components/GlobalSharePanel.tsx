@@ -38,8 +38,7 @@ import {
   collectDroppedFiles,
   createSampleFolderBundle,
   createSampleTransferBatch,
-  evaluateFolderPasswordStrength,
-  generateHighSecurityPassword,
+  generateSharePin,
   SAFE_MEMORY_SNAPSHOT_BYTES,
   trySnapshotFile,
   type FolderSelectedFile,
@@ -165,9 +164,10 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
   const [manualExpiryValue, setManualExpiryValue] = useState('3');
   const [manualExpiryUnit, setManualExpiryUnit] = useState<ManualExpiryUnit>('hours');
   const [maxDownloads, setMaxDownloads] = useState(5);
-  const [passphrase, setPassphrase] = useState('');
+  const [passphrase, setPassphrase] = useState(() => generateSharePin());
   const [showPassphrase, setShowPassphrase] = useState(false);
   const [copiedPassword, setCopiedPassword] = useState(false);
+  const [copiedSharePasswordId, setCopiedSharePasswordId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
@@ -222,11 +222,6 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
   const totalFolderBytes = useMemo(
     () => selectedFolderFiles.reduce((sum, entry) => sum + entry.file.size, 0),
     [selectedFolderFiles]
-  );
-
-  const folderPasswordStrength = useMemo(
-    () => evaluateFolderPasswordStrength(passphrase),
-    [passphrase]
   );
 
   const manualMinutesResult = useMemo(() => {
@@ -341,7 +336,7 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
   };
 
   const handleGenerateStrongPassword = () => {
-    const pwd = generateHighSecurityPassword(18);
+    const pwd = generateSharePin();
     setPassphrase(pwd);
     setShowPassphrase(true);
     setValidationError(null);
@@ -355,6 +350,17 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
       window.setTimeout(() => setCopiedPassword(false), 1800);
     } catch {
       // ignore clipboard errors
+    }
+  };
+
+  const handleCopySharePassword = async (share: GlobalShareRecord) => {
+    if (!share.sharePassword) return;
+    try {
+      await navigator.clipboard.writeText(share.sharePassword);
+      setCopiedSharePasswordId(share.shareId);
+      window.setTimeout(() => setCopiedSharePasswordId(null), 1800);
+    } catch {
+      setCopiedSharePasswordId(null);
     }
   };
 
@@ -418,42 +424,53 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
 
     if (shareType === 'file') {
       if (!selectedFile) return;
+      if (passphrase.length < 4 || passphrase.length > 12) {
+        setValidationError('Password / PIN must be between 4 and 12 characters.');
+        return;
+      }
       setValidationError(null);
-      await onCreateShare({
-        shareType: 'file',
-        file: selectedFile,
-        expiresInMinutes: resolvedExpiresInMinutes,
-        maxDownloads,
-        passphrase: passphrase.trim(),
-      });
+      try {
+        await onCreateShare({
+          shareType: 'file',
+          file: selectedFile,
+          expiresInMinutes: resolvedExpiresInMinutes,
+          maxDownloads,
+          passphrase: passphrase.trim(),
+        });
+      } catch (err) {
+        setValidationError(err instanceof Error ? err.message : 'Failed to create share.');
+        return;
+      }
       setSelectedFile(null);
-      setPassphrase('');
+      setPassphrase(generateSharePin());
       onClearPreselected();
       return;
     }
 
-    // Folder Share validation (unlimited size + mandatory High-Security Password)
     if (selectedFolderFiles.length === 0) return;
-    if (!folderPasswordStrength.valid) {
-      setValidationError(
-        'Folder sharing requires a High-Security Password (12+ chars with uppercase, lowercase, number, and symbol).'
-      );
+    if (passphrase.length < 4 || passphrase.length > 12) {
+      setValidationError('Password / PIN must be between 4 and 12 characters.');
       return;
     }
 
     setValidationError(null);
-    await onCreateShare({
-      shareType: 'folder',
-      folderName: selectedFolderName || 'Shared_Folder',
-      folderFiles: selectedFolderFiles,
-      expiresInMinutes: resolvedExpiresInMinutes,
-      maxDownloads,
-      passphrase: passphrase.trim(),
-    });
+    try {
+      await onCreateShare({
+        shareType: 'folder',
+        folderName: selectedFolderName || 'Shared_Folder',
+        folderFiles: selectedFolderFiles,
+        expiresInMinutes: resolvedExpiresInMinutes,
+        maxDownloads,
+        passphrase: passphrase.trim(),
+      });
+    } catch (err) {
+      setValidationError(err instanceof Error ? err.message : 'Failed to create share.');
+      return;
+    }
     setSelectedFolderFiles([]);
     setSelectedFolderName('');
     setShowFolderPreview(false);
-    setPassphrase('');
+    setPassphrase(generateSharePin());
   };
 
   const handleUseQuickSample = () => {
@@ -462,10 +479,7 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
       setSelectedFolderName(bundle.folderName);
       setSelectedFolderFiles(bundle.files);
       setValidationError(null);
-      if (!passphrase) {
-        setPassphrase(generateHighSecurityPassword(18));
-        setShowPassphrase(true);
-      }
+      if (!passphrase) setPassphrase(generateSharePin());
     } else {
       const sample = createSampleTransferBatch()[3]; // 3.6 MB Architecture_Notes.pdf
       setSelectedFile(sample);
@@ -479,9 +493,11 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
     wifiCompliant &&
     !isCreating &&
     expiryValid &&
+    passphrase.length >= 4 &&
+    passphrase.length <= 12 &&
     (shareType === 'file'
       ? Boolean(selectedFile)
-      : selectedFolderFiles.length > 0 && folderPasswordStrength.valid);
+      : selectedFolderFiles.length > 0);
 
   return (
     <div className="space-y-6 overflow-x-hidden max-w-full min-w-0">
@@ -580,8 +596,7 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
         {isNativeApp && !hasServerConfigured && (
           <div className="mt-4 px-4 py-3 rounded-2xl bg-[var(--md-secondary-container)]/70 border border-[var(--md-outline-variant)] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-[var(--md-on-secondary-container)]">
             <span>
-              <strong>Serverless WebRTC Mode:</strong> No signaling server configured — links embed an encrypted WebRTC STUN offer directly in the URL{' '}
-              <code className="font-mono-tabular">#fragment</code> so you can share offline from Android without a local relay.
+              A signaling relay is required to create short password-protected links and exchange connection details automatically.
             </span>
             {onOpenSettings && (
               <button
@@ -589,7 +604,7 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
                 onClick={onOpenSettings}
                 className="shrink-0 self-start sm:self-center px-3 py-1.5 rounded-full bg-[var(--md-surface)] text-[var(--md-on-surface)] font-medium border border-[var(--md-outline-variant)] hover:opacity-90 transition cursor-pointer"
               >
-                Configure Server URL
+                Configure Signaling Relay
               </button>
             )}
           </div>
@@ -826,7 +841,7 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
             )}
           </div>
 
-          {/* Dedicated High-Security Folder Password Box (Mandatory for Folder Shares) */}
+          {/* Password is shared separately from the short link */}
           {shareType === 'folder' && (
             <div className="rounded-2xl p-4 sm:p-5 bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -836,11 +851,10 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
                     className="text-xs sm:text-sm font-semibold text-[var(--md-on-surface)] inline-flex items-center gap-1.5"
                   >
                     <Lock className="w-4 h-4 text-[var(--md-primary)]" aria-hidden="true" />
-                    High-Security Folder Password (Required)
+                    Password / PIN (Required)
                   </label>
                   <p className="text-xs text-[var(--md-on-surface-variant)] mt-0.5">
-                    Encrypts the entire folder file list and file keys with 310,000 PBKDF2-SHA256 iterations.
-                    Share this password separately from the link.
+                    4–12 characters. Share this separately; it is never included in the link.
                   </p>
                 </div>
 
@@ -851,7 +865,7 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
                     className="min-h-[38px] px-3.5 py-1.5 rounded-full bg-[var(--md-primary-container)] text-[var(--md-on-primary-container)] text-xs font-medium hover:opacity-90 transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                   >
                     <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    Generate Strong Password
+                    Generate 6-Digit PIN
                   </button>
                   {passphrase && (
                     <button
@@ -870,108 +884,26 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
                 <input
                   id="folder-high-security-password"
                   type={showPassphrase ? 'text' : 'password'}
+                  maxLength={12}
                   value={passphrase}
                   onChange={(e) => {
                     setPassphrase(e.target.value);
                     setValidationError(null);
                   }}
-                  placeholder="Min 12 chars: uppercase, lowercase, digit & symbol"
+                  placeholder="4–12 characters"
                   autoComplete="new-password"
                   className="w-full min-h-[46px] pl-4 pr-11 py-2 rounded-2xl bg-[var(--md-surface)] border border-[var(--md-outline-variant)] font-mono-tabular text-sm text-[var(--md-on-surface)] placeholder:font-sans placeholder:text-[var(--md-on-surface-variant)] focus:border-[var(--md-primary)] focus:outline-none"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassphrase((v) => !v)}
-                  aria-label={showPassphrase ? 'Hide folder password' : 'Show folder password'}
+                  aria-label={showPassphrase ? 'Hide password / PIN' : 'Show password / PIN'}
                   className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[38px] min-w-[38px] flex items-center justify-center text-[var(--md-on-surface-variant)] hover:text-[var(--md-on-surface)] cursor-pointer"
                 >
                   {showPassphrase ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
 
-              {/* 4-Segment Strength Bar + Inline Requirement Checklist */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="grid grid-cols-4 gap-1.5 flex-1 max-w-xs">
-                    {[1, 2, 3, 4].map((seg) => {
-                      const active = folderPasswordStrength.score >= seg;
-                      const barColor =
-                        folderPasswordStrength.score >= 4
-                          ? 'bg-[var(--md-success)]'
-                          : folderPasswordStrength.score === 3
-                            ? 'bg-[var(--md-primary)]'
-                            : folderPasswordStrength.score === 2
-                              ? 'bg-amber-500'
-                              : 'bg-[var(--md-error)]';
-                      return (
-                        <div
-                          key={seg}
-                          className={`h-1.5 rounded-full transition-colors ${
-                            active ? barColor : 'bg-[var(--md-surface-container-highest)]'
-                          }`}
-                        />
-                      );
-                    })}
-                  </div>
-                  <span
-                    className={`text-xs font-medium ${
-                      folderPasswordStrength.valid
-                        ? 'text-[var(--md-success)]'
-                        : 'text-[var(--md-on-surface-variant)]'
-                    }`}
-                  >
-                    {folderPasswordStrength.label}
-                  </span>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono-tabular">
-                  <span
-                    className={
-                      folderPasswordStrength.checks.minLength
-                        ? 'text-[var(--md-success)]'
-                        : 'text-[var(--md-on-surface-variant)]'
-                    }
-                  >
-                    {folderPasswordStrength.checks.minLength ? '✓' : '○'} 12+ chars
-                  </span>
-                  <span
-                    className={
-                      folderPasswordStrength.checks.hasUpper
-                        ? 'text-[var(--md-success)]'
-                        : 'text-[var(--md-on-surface-variant)]'
-                    }
-                  >
-                    {folderPasswordStrength.checks.hasUpper ? '✓' : '○'} A–Z
-                  </span>
-                  <span
-                    className={
-                      folderPasswordStrength.checks.hasLower
-                        ? 'text-[var(--md-success)]'
-                        : 'text-[var(--md-on-surface-variant)]'
-                    }
-                  >
-                    {folderPasswordStrength.checks.hasLower ? '✓' : '○'} a–z
-                  </span>
-                  <span
-                    className={
-                      folderPasswordStrength.checks.hasNumber
-                        ? 'text-[var(--md-success)]'
-                        : 'text-[var(--md-on-surface-variant)]'
-                    }
-                  >
-                    {folderPasswordStrength.checks.hasNumber ? '✓' : '○'} 0–9
-                  </span>
-                  <span
-                    className={
-                      folderPasswordStrength.checks.hasSymbol
-                        ? 'text-[var(--md-success)]'
-                        : 'text-[var(--md-on-surface-variant)]'
-                    }
-                  >
-                    {folderPasswordStrength.checks.hasSymbol ? '✓' : '○'} Symbol (!@#…)
-                  </span>
-                </div>
-              </div>
             </div>
           )}
 
@@ -1139,15 +1071,16 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
                   className="text-xs font-medium text-[var(--md-on-surface-variant)] mb-2 inline-flex items-center gap-1.5"
                 >
                   <Lock className="w-3.5 h-3.5" aria-hidden="true" />
-                  Passphrase Lock (Optional)
+                Password / PIN (Required)
                 </label>
                 <div className="relative">
                   <input
                     id="global-share-passphrase"
                     type={showPassphrase ? 'text' : 'password'}
+                    maxLength={12}
                     value={passphrase}
                     onChange={(e) => setPassphrase(e.target.value)}
-                    placeholder="Extra PBKDF2 lock"
+                    placeholder="4–12 characters"
                     autoComplete="new-password"
                     className="w-full min-h-[44px] pl-3.5 pr-11 py-2 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-sm text-[var(--md-on-surface)] placeholder:text-[var(--md-on-surface-variant)] focus:border-[var(--md-primary)] focus:outline-none"
                   />
@@ -1161,8 +1094,16 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
                   </button>
                 </div>
                 <p className="text-[11px] text-[var(--md-on-surface-variant)] mt-1.5">
-                  Wraps the P2P file key with 200,000 PBKDF2-SHA256 iterations locally.
+                  Encrypts the share key locally with PBKDF2-SHA256. Send the password separately.
                 </p>
+                <button
+                  type="button"
+                  onClick={handleGenerateStrongPassword}
+                  className="mt-2 min-h-[36px] px-3 py-1.5 rounded-full bg-[var(--md-primary-container)] text-[var(--md-on-primary-container)] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  Generate 6-Digit PIN
+                </button>
               </div>
             )}
           </div>
@@ -1185,7 +1126,7 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
               <KeyRound className="w-3.5 h-3.5 text-[var(--md-primary)]" aria-hidden="true" />
               {shareType === 'folder'
                 ? 'Zero server upload · Encrypted file tree · 310k PBKDF2 + AES-256-GCM'
-                : 'Zero server upload · Key stays in URL #fragment · Direct WebRTC DTLS + AES-256-GCM'}
+                : 'Zero server upload · Password-protected key · Direct WebRTC DTLS + AES-256-GCM'}
             </span>
 
             <button
@@ -1197,8 +1138,8 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
               {isCreating
                 ? 'Preparing P2P Link…'
                 : shareType === 'folder'
-                  ? 'Lock & Create Folder P2P Link'
-                  : 'Create Direct P2P Link'}
+                  ? 'Lock & Create Password-Protected Link'
+                  : 'Create Password-Protected Link'}
             </button>
           </div>
         </form>
@@ -1329,6 +1270,22 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
                         {isCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                         {isCopied ? 'Copied Link' : 'Copy Link'}
                       </button>
+
+                      {share.sharePassword && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySharePassword(share)}
+                          className="min-h-[40px] px-3.5 py-1.5 rounded-full border border-[var(--md-outline-variant)] text-xs font-medium text-[var(--md-on-surface)] hover:bg-[var(--md-surface-container-low)] transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                          title="Copy the separate Password / PIN"
+                        >
+                          {copiedSharePasswordId === share.shareId ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <KeyRound className="w-3.5 h-3.5" />
+                          )}
+                          {copiedSharePasswordId === share.shareId ? 'Copied PIN' : 'Copy PIN'}
+                        </button>
+                      )}
 
                       {(isNativeApp || (typeof navigator !== 'undefined' && typeof navigator.share === 'function')) && (
                         <button

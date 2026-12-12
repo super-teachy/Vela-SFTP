@@ -268,8 +268,8 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
     e.preventDefault();
     if (!meta || meta.shareType !== 'folder' || isUnlockingFolder) return;
 
-    if (!fragmentKey) {
-      setDecryptError('Missing decryption key in URL #fragment. Request the complete share link.');
+    if (!fragmentKey && !meta.passphraseProtected) {
+      setDecryptError('This share is missing its decryption key or Password / PIN.');
       return;
     }
     if (!passphrase.trim()) {
@@ -361,25 +361,6 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
         },
       });
 
-      // Record download session completion on signaling broker (skip in serverless mode)
-      if (meta.transport !== 'webrtc-serverless') {
-        const completeRes = await fetch(
-          apiUrl(`/api/shares/${encodeURIComponent(meta.shareId)}/complete`),
-          { method: 'POST' }
-        );
-        const completeParsed = await parseJsonResponseSafe<{ downloadCount?: number }>(completeRes);
-        if (completeParsed.ok && completeParsed.data) {
-          setMeta((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  downloadCount: completeParsed.data?.downloadCount ?? prev.downloadCount + 1,
-                }
-              : prev
-          );
-        }
-      }
-
       setProgress(100);
       setSpeedMBps(result.averageSpeedMBps);
       setEtaSeconds(0);
@@ -404,8 +385,8 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
     e.preventDefault();
     if (!meta || meta.shareType !== 'file' || isStreaming) return;
 
-    if (!fragmentKey) {
-      setDecryptError('Missing decryption key in the URL #fragment. Request the complete share link.');
+    if (!fragmentKey && !meta.passphraseProtected) {
+      setDecryptError('This share is missing its decryption key or Password / PIN.');
       return;
     }
 
@@ -437,7 +418,7 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
       setStatusMessage(
         meta.passphraseProtected
           ? 'Deriving PBKDF2-SHA256 key & unlocking AES-256-GCM key…'
-          : 'Importing AES-256-GCM key from URL #fragment…'
+          : 'Importing AES-256-GCM key…'
       );
 
       let aesKey: CryptoKey;
@@ -513,21 +494,6 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
           },
         });
 
-        const completeRes = await fetch(
-          apiUrl(`/api/shares/${encodeURIComponent(meta.shareId)}/complete`),
-          { method: 'POST' }
-        );
-        const completeParsed = await parseJsonResponseSafe<{ downloadCount?: number }>(completeRes);
-        if (completeParsed.ok && completeParsed.data) {
-          setMeta((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  downloadCount: completeParsed.data?.downloadCount ?? prev.downloadCount + 1,
-                }
-              : prev
-          );
-        }
       }
 
       if (!result.savedToDisk && result.blob) {
@@ -698,7 +664,11 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
               <div className="text-[var(--md-on-surface-variant)]">URL Key Fragment</div>
               <div className="text-[var(--md-on-surface)] mt-0.5 inline-flex items-center gap-1.5">
                 <KeyRound className="w-3.5 h-3.5 text-[var(--md-success)]" aria-hidden="true" />
-                {fragmentKey ? 'Present locally (zero-knowledge)' : 'Missing from URL'}
+                {meta.passphraseProtected
+                  ? 'Derived locally from Password / PIN'
+                  : fragmentKey
+                    ? 'Present locally (zero-knowledge)'
+                    : 'Missing from URL'}
               </div>
             </div>
 
@@ -708,12 +678,12 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
                 {isFolder ? (
                   <>
                     <Lock className="w-3.5 h-3.5 text-[var(--md-primary)]" aria-hidden="true" />
-                    High-Security Password ({Math.round((meta.pbkdf2Iterations || 310000) / 1000)}k PBKDF2)
+                    Password / PIN ({Math.round((meta.pbkdf2Iterations || 600000) / 1000)}k PBKDF2)
                   </>
                 ) : meta.passphraseProtected ? (
                   <>
                     <Lock className="w-3.5 h-3.5 text-[var(--md-primary)]" aria-hidden="true" />
-                    PBKDF2 Passphrase Required
+                    PBKDF2 Password / PIN Required
                   </>
                 ) : (
                   <>
@@ -758,15 +728,16 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
                   htmlFor="recipient-folder-password"
                   className="block text-xs font-medium text-[var(--md-on-surface-variant)] mb-1.5"
                 >
-                  High-Security Folder Password
+                  Password / PIN
                 </label>
                 <div className="relative">
                   <input
                     id="recipient-folder-password"
                     type={showPassphrase ? 'text' : 'password'}
+                    maxLength={12}
                     value={passphrase}
                     onChange={(e) => setPassphrase(e.target.value)}
-                    placeholder="Enter folder password from sender"
+                    placeholder="4–12 characters"
                     className="w-full min-h-[46px] pl-4 pr-11 py-2 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] font-mono-tabular text-sm text-[var(--md-on-surface)] placeholder:font-sans focus:border-[var(--md-primary)] focus:outline-none"
                   />
                   <button
@@ -815,7 +786,11 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
 
               <button
                 type="submit"
-                disabled={isUnlockingFolder || !fragmentKey || !passphrase.trim()}
+                disabled={
+                  isUnlockingFolder ||
+                  (!fragmentKey && !meta.passphraseProtected) ||
+                  !passphrase.trim()
+                }
                 className="w-full min-h-[50px] px-6 py-3 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-sm font-medium hover:opacity-90 disabled:opacity-45 transition inline-flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Unlock className="w-4 h-4" aria-hidden="true" />
@@ -1064,15 +1039,16 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
                     htmlFor="recipient-passphrase"
                     className="block text-xs font-medium text-[var(--md-on-surface-variant)] mb-1.5"
                   >
-                    Enter Share Passphrase
+                    Enter Password / PIN
                   </label>
                   <div className="relative">
                     <input
                       id="recipient-passphrase"
                       type={showPassphrase ? 'text' : 'password'}
+                      maxLength={12}
                       value={passphrase}
                       onChange={(e) => setPassphrase(e.target.value)}
-                      placeholder="Passphrase provided by sender"
+                      placeholder="4–12 characters"
                       className="w-full min-h-[46px] pl-4 pr-11 py-2 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-sm text-[var(--md-on-surface)] focus:border-[var(--md-primary)] focus:outline-none"
                     />
                     <button
@@ -1161,7 +1137,12 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   type="submit"
-                  disabled={isStreaming || !fragmentKey || !meta.senderOnline}
+                  disabled={
+                    isStreaming ||
+                    (!fragmentKey && !meta.passphraseProtected) ||
+                    !meta.senderOnline ||
+                    (meta.passphraseProtected && !passphrase.trim())
+                  }
                   className="flex-1 min-h-[50px] px-6 py-3 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-sm font-medium hover:opacity-90 disabled:opacity-45 transition inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Download className="w-4 h-4" aria-hidden="true" />

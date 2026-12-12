@@ -135,6 +135,7 @@ export interface NsdPeer {
   sftpPort: number;
   wifi5Capable: boolean;
   lastSeenAt?: number;
+  shareId?: string;
 }
 
 export interface BlePeer {
@@ -240,6 +241,12 @@ export interface VelaNativePlugin {
     deviceName?: string;
   }): Promise<{ discovering: boolean; serviceType: string; peers: NsdPeer[] }>;
   stopDiscovery(options?: { unregister?: boolean }): Promise<{ discovering: boolean }>;
+  startShareKeepAlive(options: {
+    shareId: string;
+    deviceName?: string;
+    port?: number;
+  }): Promise<{ active: boolean }>;
+  stopShareKeepAlive(options: { shareId: string }): Promise<{ active: boolean }>;
   scanBlePeers(options?: {
     durationMs?: number;
     includeAllDevices?: boolean;
@@ -289,6 +296,10 @@ export interface VelaNativePlugin {
   addListener(
     eventName: 'transferProgress',
     listenerFunc: (event: TransferProgressEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'peerFound',
+    listenerFunc: (peer: NsdPeer) => void
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: 'peerDiscovered',

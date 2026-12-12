@@ -218,6 +218,7 @@ export interface GlobalShareRecord {
   shareId: string;
   deleteToken: string;
   shareUrl: string;
+  sharePassword?: string;
   shareType: GlobalShareType;
   name: string;
   size: number;
@@ -227,6 +228,7 @@ export interface GlobalShareRecord {
   totalChunks: number;
   sha256: string;
   passphraseProtected: boolean;
+  passwordOnly?: boolean;
   highSecurityPassword?: boolean;
   pbkdf2Iterations: number;
   maxDownloads: number; // 0 = unlimited
@@ -258,6 +260,7 @@ export interface GlobalSharePublicMeta {
   senderOnline: boolean;
   activePeers: number;
   passphraseProtected: boolean;
+  passwordOnly?: boolean;
   pbkdf2Iterations: number;
   pbkdf2SaltBase64: string | null;
   wrappedKeyBase64: string | null;

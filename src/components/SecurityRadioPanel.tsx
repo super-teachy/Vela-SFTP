@@ -27,6 +27,9 @@ import {
   getDefaultPublicReceiverUrl,
   getEnvDefaultServerUrl,
   isLocalhostUrl,
+  getSavedTurnServerConfig,
+  saveTurnServerConfig,
+  type TurnServerConfig,
 } from '../lib/serverConfig';
 import { VELA_THEME_PALETTES } from '../lib/themes';
 import { WIFI_RADIO_PROFILES } from '../lib/wifiGuard';
@@ -165,6 +168,8 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
   const [serverDraft, setServerDraft] = React.useState(serverBaseUrl);
   const [receiverDraft, setReceiverDraft] = React.useState(publicReceiverUrl);
   const [sftpDraft, setSftpDraft] = React.useState<DirectSftpConfig>(directSftpConfig);
+  const [turnDraft, setTurnDraft] = React.useState<TurnServerConfig>(getSavedTurnServerConfig);
+  const [turnMessage, setTurnMessage] = React.useState('');
   const [copiedServerDetails, setCopiedServerDetails] = React.useState(false);
 
   React.useEffect(() => {
@@ -418,12 +423,12 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
             </div>
             <div>
               <h2 className="text-base sm:text-lg font-semibold text-[var(--md-on-surface)] tracking-tight">
-                Optional Relay &amp; WebRTC Signaling Server
+                Signaling Relay URL
               </h2>
               <p className="text-xs sm:text-sm text-[var(--md-on-surface-variant)] mt-0.5 leading-relaxed">
                 {isNativeApp
-                  ? 'Stored locally on-device (or defaulted from VITE_API_BASE_URL). Leave blank for Direct Native SFTP + Serverless WebRTC P2P mode, or enter a Vela relay URL for room pairing and instant signaling.'
-                  : 'Defaults to this page’s origin (or VITE_API_BASE_URL). Override to connect this browser to another desktop or LAN Vela SFTP host.'}
+                  ? 'Stored locally on-device (or defaulted from VITE_API_BASE_URL). Required for short password-protected share links and internet signaling.'
+                  : 'Defaults to this page’s origin (or VITE_API_BASE_URL). Set a Vela server URL to enable automatic WebRTC signaling for short share links.'}
               </p>
               {envDefaultServerUrl && (
                 <p className="text-[11px] font-mono-tabular text-[var(--md-on-surface-variant)] mt-1">
@@ -467,7 +472,7 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
             value={serverDraft}
             onChange={(e) => setServerDraft(e.target.value)}
             placeholder="Optional: http://192.168.1.50:3000"
-            aria-label="Vela SFTP relay server URL"
+            aria-label="Signaling Relay URL"
             className="flex-1 min-w-0 min-h-[44px] px-4 py-2 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] font-mono-tabular text-sm text-[var(--md-on-surface)] focus:border-[var(--md-primary)] focus:outline-none"
           />
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -475,7 +480,7 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
               type="submit"
               className="min-h-[44px] px-4 py-2 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-xs sm:text-sm font-semibold hover:opacity-90 transition whitespace-nowrap cursor-pointer"
             >
-              Connect Relay
+              Save Relay URL
             </button>
             {serverBaseUrl && (
               <button
@@ -487,6 +492,82 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
               </button>
             )}
           </div>
+        </form>
+
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (
+              turnDraft.urls &&
+              (!/^(turns?):[^\s]+$/i.test(turnDraft.urls.trim()) ||
+                !turnDraft.username.trim() ||
+                !turnDraft.credential)
+            ) {
+              setTurnMessage('Enter a valid turn: / turns: URL, username, and credential.');
+              return;
+            }
+            const saved = saveTurnServerConfig(turnDraft);
+            setTurnDraft(saved);
+            setTurnMessage(saved.urls ? 'TURN server saved on this device.' : 'TURN server cleared.');
+          }}
+          className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-4 border-t border-[var(--md-outline-variant)]"
+        >
+          <div className="sm:col-span-2">
+            <h3 className="text-sm font-semibold text-[var(--md-on-surface)]">Optional TURN Server</h3>
+            <p className="text-xs text-[var(--md-on-surface-variant)] mt-0.5">
+              Adds a configurable relay candidate when direct STUN connectivity is blocked. Credentials stay in local device storage.
+            </p>
+          </div>
+          <input
+            type="text"
+            value={turnDraft.urls}
+            onChange={(event) => setTurnDraft((current) => ({ ...current, urls: event.target.value }))}
+            placeholder="turn:turn.example.com:3478"
+            aria-label="TURN server URL"
+            className="min-h-[44px] px-4 py-2 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] font-mono-tabular text-sm text-[var(--md-on-surface)] focus:border-[var(--md-primary)] focus:outline-none"
+          />
+          <input
+            type="text"
+            value={turnDraft.username}
+            onChange={(event) => setTurnDraft((current) => ({ ...current, username: event.target.value }))}
+            placeholder="TURN username"
+            aria-label="TURN username"
+            autoComplete="username"
+            className="min-h-[44px] px-4 py-2 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-sm text-[var(--md-on-surface)] focus:border-[var(--md-primary)] focus:outline-none"
+          />
+          <input
+            type="password"
+            value={turnDraft.credential}
+            onChange={(event) => setTurnDraft((current) => ({ ...current, credential: event.target.value }))}
+            placeholder="TURN credential"
+            aria-label="TURN credential"
+            autoComplete="new-password"
+            className="min-h-[44px] px-4 py-2 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] text-sm text-[var(--md-on-surface)] focus:border-[var(--md-primary)] focus:outline-none"
+          />
+          <div className="flex items-center gap-2">
+            <button
+              type="submit"
+              className="min-h-[44px] px-4 py-2 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-xs font-semibold cursor-pointer"
+            >
+              Save TURN
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const cleared = { urls: '', username: '', credential: '' };
+                setTurnDraft(cleared);
+                setTurnMessage(saveTurnServerConfig(cleared).urls ? 'Unable to clear TURN settings.' : 'TURN server cleared.');
+              }}
+              className="min-h-[44px] px-4 py-2 rounded-full border border-[var(--md-outline-variant)] text-xs font-medium text-[var(--md-on-surface)] cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+          {turnMessage && (
+            <p className="sm:col-span-2 text-xs text-[var(--md-on-surface-variant)]" role="status">
+              {turnMessage}
+            </p>
+          )}
         </form>
 
         {/* Public Web Receiver URL (for Shareable Links generated on Android/Capacitor) */}

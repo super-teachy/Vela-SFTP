@@ -145,6 +145,8 @@ class VelaNativePlugin : Plugin() {
     private var nsdManager: NsdManager? = null
     private var nsdDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var nsdRegistrationListener: NsdManager.RegistrationListener? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private val activeShareIds = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var registeredNsdServiceName: String? = null
@@ -190,6 +192,7 @@ class VelaNativePlugin : Plugin() {
         val sftpPort: Int,
         val wifi5Capable: Boolean,
         val lastSeenAt: Long,
+        val shareId: String? = null,
     ) {
         fun toJSObject(): JSObject = JSObject().apply {
             put("id", "mdns-$hostIp-$sftpPort")
@@ -199,6 +202,7 @@ class VelaNativePlugin : Plugin() {
             put("hostIp", hostIp)
             put("sftpPort", sftpPort)
             put("wifi5Capable", wifi5Capable)
+            put("shareId", shareId ?: "")
             put("lastSeenAt", lastSeenAt)
         }
     }
@@ -235,6 +239,8 @@ class VelaNativePlugin : Plugin() {
         TransferForegroundService.removeProgressListener(progressListener)
         stopNsdDiscoveryInternal()
         unregisterNsdServiceInternal()
+        activeShareIds.clear()
+        runCatching { TransferForegroundService.getActiveInstance()?.setActiveShareSessions(0) }
         nsdResolveWorkerJob?.cancel()
         nsdResolveChannel.close()
         stopBleScanInternal()
@@ -429,10 +435,78 @@ class VelaNativePlugin : Plugin() {
         call.resolve(JSObject().apply { put("discovering", false) })
     }
 
+    @PluginMethod
+    fun startShareKeepAlive(call: PluginCall) {
+        val shareId = call.getString("shareId")?.trim().orEmpty()
+        if (shareId.isBlank() || shareId.length > 128) {
+            call.reject("A valid active share ID is required.", "INVALID_SHARE_ID")
+            return
+        }
+        val deviceName = call.getString("deviceName")?.takeIf { it.isNotBlank() }
+            ?: "${Build.MODEL} (Android)"
+        val port = (call.getInt("port", DEFAULT_SFTP_PORT) ?: DEFAULT_SFTP_PORT).coerceIn(1, 65535)
+        activeShareIds.add(shareId)
+
+        pluginScope.launch {
+            try {
+                val service = TransferForegroundService.ensureStarted(
+                    context = context,
+                    title = "Vela SFTP — Active Transfer",
+                    text = "Keeping the active share available",
+                )
+                service.setActiveShareSessions(activeShareIds.size)
+                val serverStatus = service.getLocalSftpServerStatus()
+                if (serverStatus.running) {
+                    registerNsdServiceInternal(
+                        hostIp = resolveLocalIpv4Address(),
+                        port = serverStatus.port.takeIf { it > 0 } ?: port,
+                        deviceName = deviceName,
+                        wifi5Capable = inspectWifiLink().isWifi5OrHigher,
+                        shareId = shareId,
+                    )
+                }
+                call.resolve(JSObject().apply { put("active", true) })
+            } catch (err: Throwable) {
+                activeShareIds.remove(shareId)
+                call.reject(
+                    err.message ?: "Could not keep the share active.",
+                    "SHARE_KEEPALIVE_FAILED",
+                    Exception(err.message ?: err.toString(), err),
+                )
+            }
+        }
+    }
+
+    @PluginMethod
+    fun stopShareKeepAlive(call: PluginCall) {
+        val shareId = call.getString("shareId")?.trim().orEmpty()
+        activeShareIds.remove(shareId)
+        val service = TransferForegroundService.getActiveInstance()
+        service?.setActiveShareSessions(activeShareIds.size)
+        val serverStatus = service?.getLocalSftpServerStatus()
+        if (activeShareIds.isEmpty()) {
+            if (serverStatus?.running != true) {
+                unregisterNsdServiceInternal()
+            } else {
+                registerNsdServiceInternal(
+                    hostIp = resolveLocalIpv4Address(),
+                    port = serverStatus.port,
+                    deviceName = "${Build.MODEL} (Android)",
+                    wifi5Capable = inspectWifiLink().isWifi5OrHigher,
+                )
+            }
+        }
+        call.resolve(JSObject().apply { put("active", activeShareIds.isNotEmpty()) })
+    }
+
     private fun executeStartDiscovery(call: PluginCall) {
         val manager = nsdManager
         if (manager == null) {
             call.reject("Android NsdManager is unavailable on this device.", "NSD_UNAVAILABLE")
+            return
+        }
+        if (!acquireMulticastLock()) {
+            call.reject("Could not acquire the Wi-Fi multicast lock for mDNS discovery.", "MULTICAST_LOCK_FAILED")
             return
         }
 
@@ -451,6 +525,7 @@ class VelaNativePlugin : Plugin() {
                 port = advertisePort,
                 deviceName = advertiseName,
                 wifi5Capable = link.isWifi5OrHigher,
+                shareId = activeShareIds.firstOrNull(),
             )
         }
 
@@ -543,6 +618,7 @@ class VelaNativePlugin : Plugin() {
                 }
                 discoveredNsdPeers[peer.serviceName] = peer
                 notifyListeners(EVENT_PEER_DISCOVERED, peer.toJSObject())
+                notifyListeners(EVENT_PEER_FOUND, peer.toJSObject())
             }
         }
     }
@@ -599,6 +675,7 @@ class VelaNativePlugin : Plugin() {
             sftpPort = sftpPort,
             wifi5Capable = wifi5Capable,
             lastSeenAt = System.currentTimeMillis(),
+            shareId = attrString("shareId"),
         )
     }
 
@@ -607,9 +684,11 @@ class VelaNativePlugin : Plugin() {
         port: Int,
         deviceName: String,
         wifi5Capable: Boolean,
+        shareId: String? = activeShareIds.firstOrNull(),
     ) {
         val manager = nsdManager ?: return
         unregisterNsdServiceInternal()
+        if (!acquireMulticastLock()) return
 
         val sanitizedModel = Build.MODEL.replace(Regex("[^A-Za-z0-9_-]"), "").take(14).ifEmpty { "Android" }
         val serviceInfo = NsdServiceInfo().apply {
@@ -621,6 +700,7 @@ class VelaNativePlugin : Plugin() {
             setAttribute("hostIp", hostIp)
             setAttribute("sftpPort", port.toString())
             setAttribute("wifi5Capable", if (wifi5Capable) "true" else "false")
+            shareId?.take(128)?.let { setAttribute("shareId", it) }
         }
 
         val regListener = object : NsdManager.RegistrationListener {
@@ -658,6 +738,7 @@ class VelaNativePlugin : Plugin() {
         if (manager != null && listener != null) {
             runCatching { manager.unregisterService(listener) }
         }
+        if (nsdDiscoveryListener == null) releaseMulticastLock()
     }
 
     private fun stopNsdDiscoveryInternal() {
@@ -667,6 +748,25 @@ class VelaNativePlugin : Plugin() {
         if (manager != null && listener != null) {
             runCatching { manager.stopServiceDiscovery(listener) }
         }
+        if (nsdRegistrationListener == null) releaseMulticastLock()
+    }
+
+    private fun acquireMulticastLock(): Boolean = runCatching {
+        val manager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ?: return false
+        val lock = multicastLock ?: manager.createMulticastLock("VelaSftp::mDNS").apply {
+            setReferenceCounted(false)
+            multicastLock = this
+        }
+        if (!lock.isHeld) lock.acquire()
+        lock.isHeld
+    }.getOrDefault(false)
+
+    private fun releaseMulticastLock() {
+        runCatching {
+            multicastLock?.let { if (it.isHeld) it.release() }
+        }
+        multicastLock = null
     }
 
     // -------------------------------------------------------------------------
@@ -2484,6 +2584,7 @@ class VelaNativePlugin : Plugin() {
     companion object {
         private const val EVENT_TRANSFER_PROGRESS = "transferProgress"
         private const val EVENT_PEER_DISCOVERED = "peerDiscovered"
+        private const val EVENT_PEER_FOUND = "peerFound"
         private const val EVENT_PEER_LOST = "peerLost"
         private const val EVENT_BLE_PEER_DISCOVERED = "blePeerDiscovered"
         private const val EVENT_BLE_HANDSHAKE_RECEIVED = "bleHandshakeReceived"

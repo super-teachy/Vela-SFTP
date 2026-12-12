@@ -1,10 +1,11 @@
 import {
   DEFAULT_PUBLIC_RECEIVER_URL,
+  apiUrl,
   getDefaultPublicReceiverUrl,
   hasConfiguredServerUrl,
   isCapacitorNative,
+  getConfiguredIceServers,
   shareBaseUrl,
-  wsUrl,
 } from './serverConfig';
 
 export { DEFAULT_PUBLIC_RECEIVER_URL, getDefaultPublicReceiverUrl, shareBaseUrl };
@@ -21,7 +22,7 @@ import {
   P2P_CHUNK_SIZE_BYTES,
 } from './p2pConstants';
 
-// 48 KB raw chunk -> 49,184 bytes encrypted frame (safely below universal 64 KB WebRTC SCTP limit)
+// Keep the complete encrypted frame at 64 KB, including its 16-byte header and AES-GCM IV.
 export { DISK_STREAM_THRESHOLD_BYTES, MAX_EAGER_SHA256_BYTES, P2P_CHUNK_SIZE_BYTES } from './p2pConstants';
 
 // Unlimited direct peer-to-peer file or folder sharing (no size limit, 0 bytes uploaded to server)
@@ -47,6 +48,7 @@ export async function tryOpenDiskSaveStream(
       createWritable: () => Promise<DiskWritableStream>;
     }>;
   };
+
   if (typeof win.showSaveFilePicker !== 'function') {
     return { stream: null, cancelled: false };
   }
@@ -63,17 +65,133 @@ export async function tryOpenDiskSaveStream(
   }
 }
 
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-];
-
 const BUFFER_HIGH_WATERMARK = 1024 * 1024; // 1 MB
 const BUFFER_LOW_THRESHOLD = 256 * 1024; // 256 KB
+const DATA_CHANNEL_HEARTBEAT_MS = 2_000;
 
-function getSignalWsUrl(): string {
-  return wsUrl('/ws/signal');
+class PollingSignalSocket {
+  readyState = 0;
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent<string>) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+
+  private readonly shareId: string;
+  private readonly role: 'host' | 'peer';
+  private readonly hostToken: string;
+  private peerId = '';
+  private cursor = 0;
+  private closed = false;
+  private failures = 0;
+  private lastError = '';
+  private pollTimer: number | null = null;
+  private sendQueue: Promise<void> = Promise.resolve();
+
+  constructor(shareId: string, role: 'host' | 'peer', hostToken = '') {
+    this.shareId = shareId;
+    this.role = role;
+    this.hostToken = hostToken;
+    window.setTimeout(() => {
+      if (this.closed) return;
+      this.readyState = 1;
+      this.onopen?.(new Event('open'));
+      void this.poll();
+    }, 0);
+  }
+
+  send(raw: string): void {
+    if (this.closed || this.readyState !== 1) return;
+    this.sendQueue = this.sendQueue
+      .then(async () => {
+        const payload = JSON.parse(raw) as Record<string, unknown>;
+        const response = await fetch(this.endpoint(), {
+          method: 'POST',
+          headers: this.headers(),
+          body: JSON.stringify(payload),
+          cache: 'no-store',
+        });
+        const result = (await response.json()) as {
+          response?: Record<string, unknown>;
+          peerId?: string;
+          message?: string;
+        };
+        if (!response.ok) throw new Error(result.message || `Signaling failed (HTTP ${response.status}).`);
+        if (typeof result.peerId === 'string') this.peerId = result.peerId;
+        if (result.response) this.dispatch(result.response);
+        this.failures = 0;
+      })
+      .catch((error: unknown) =>
+        this.notifyFailure(error instanceof Error ? error.message : 'Signaling request failed.')
+      );
+  }
+
+  close(code = 1000, reason = 'closed'): void {
+    if (this.closed) return;
+    if (this.role === 'peer' && this.peerId) this.sendSignalCleanup('peer:leave');
+    if (this.role === 'host') this.sendSignalCleanup('host:unregister');
+    this.closed = true;
+    this.readyState = 3;
+    if (this.pollTimer !== null) window.clearTimeout(this.pollTimer);
+    this.onclose?.(new CloseEvent('close', { code, reason }));
+  }
+
+  private endpoint(): string {
+    return apiUrl(`/api/signal/${encodeURIComponent(this.shareId)}`);
+  }
+
+  private headers(): HeadersInit {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.role === 'host') headers['X-Host-Token'] = this.hostToken;
+    if (this.role === 'peer' && this.peerId) headers['X-Peer-Id'] = this.peerId;
+    return headers;
+  }
+
+  private sendSignalCleanup(type: string): void {
+    void fetch(this.endpoint(), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ type }),
+      keepalive: true,
+    }).catch(() => {});
+  }
+
+  private async poll(): Promise<void> {
+    if (this.closed) return;
+    try {
+      const url = `${this.endpoint()}?since=${this.cursor}`;
+      const response = await fetch(url, { headers: this.headers(), cache: 'no-store' });
+      const result = (await response.json()) as {
+        events?: Array<{ id: number; payload: Record<string, unknown> }>;
+        cursor?: number;
+        message?: string;
+      };
+      if (!response.ok) throw new Error(result.message || `Signaling failed (HTTP ${response.status}).`);
+      for (const event of result.events || []) {
+        this.cursor = Math.max(this.cursor, Number(event.id) || 0);
+        this.dispatch(event.payload);
+      }
+      this.cursor = Math.max(this.cursor, Number(result.cursor) || 0);
+      this.failures = 0;
+    } catch (error) {
+      this.notifyFailure(error instanceof Error ? error.message : 'Signaling poll failed.');
+    } finally {
+      if (!this.closed) this.pollTimer = window.setTimeout(() => void this.poll(), 300);
+    }
+  }
+
+  private notifyFailure(message: string): void {
+    this.lastError = message;
+    this.failures += 1;
+    if (this.failures >= 4) {
+      this.onerror?.(new Event('error'));
+      this.dispatch({ type: 'signal:error', message: this.lastError });
+      this.close(1011, this.lastError.slice(0, 120));
+    }
+  }
+
+  private dispatch(payload: Record<string, unknown>): void {
+    this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(payload) }));
+  }
 }
 
 async function encryptP2PFrame(
@@ -109,11 +227,11 @@ async function decryptP2PFrame(
   return { chunkIndex, plaintext };
 }
 
-function waitForBufferDrain(channel: RTCDataChannel): Promise<void> {
+function waitForBufferDrain(channel: RTCDataChannel, nextFrameBytes = 0): Promise<void> {
   if (channel.readyState !== 'open') {
     return Promise.reject(new Error('Peer data channel closed during transfer.'));
   }
-  if (channel.bufferedAmount <= BUFFER_HIGH_WATERMARK) {
+  if (channel.bufferedAmount + nextFrameBytes <= BUFFER_HIGH_WATERMARK) {
     return Promise.resolve();
   }
   return new Promise((resolve, reject) => {
@@ -134,6 +252,41 @@ function waitForBufferDrain(channel: RTCDataChannel): Promise<void> {
     channel.addEventListener('close', onClose);
     channel.addEventListener('error', onClose);
   });
+}
+
+function enableDataChannelHeartbeat(channel: RTCDataChannel): void {
+  channel.bufferedAmountLowThreshold = BUFFER_LOW_THRESHOLD;
+  let intervalId: number | null = null;
+  const stop = () => {
+    if (intervalId !== null) {
+      window.clearInterval(intervalId);
+      intervalId = null;
+    }
+    channel.removeEventListener('open', start);
+    channel.removeEventListener('close', stop);
+  };
+  const start = () => {
+    if (intervalId !== null) return;
+    intervalId = window.setInterval(() => {
+      if (channel.readyState === 'open') {
+        channel.send(JSON.stringify({ type: 'ping', sentAt: Date.now() }));
+      }
+    }, DATA_CHANNEL_HEARTBEAT_MS);
+  };
+  channel.addEventListener('message', (event: MessageEvent) => {
+    if (typeof event.data !== 'string') return;
+    try {
+      const message = JSON.parse(event.data) as { type?: string };
+      if (message.type === 'ping' && channel.readyState === 'open') {
+        channel.send(JSON.stringify({ type: 'pong' }));
+      }
+    } catch {
+      // Other data-channel messages are handled by the transfer protocol.
+    }
+  });
+  channel.addEventListener('open', start);
+  channel.addEventListener('close', stop);
+  if (channel.readyState === 'open') start();
 }
 
 export interface HostFileEntry {
@@ -162,7 +315,10 @@ interface HostPeerSlot {
   pendingIce: RTCIceCandidateInit[];
   remoteDescSet: boolean;
   cancelled: boolean;
+  iceRestartAttempted: boolean;
+  iceRestartTimer: number | null;
   completedAck: boolean;
+  awaitingCompletionAck: boolean;
   ackTimer: number | null;
   sendQueue: Promise<void>;
 }
@@ -183,7 +339,7 @@ export class P2PShareHost {
   private readonly aesKey: CryptoKey;
   private readonly callbacks: P2PHostCallbacks;
 
-  private ws: WebSocket | null = null;
+  private ws: PollingSignalSocket | null = null;
   private peers = new Map<string, HostPeerSlot>();
   private destroyed = false;
   private reconnectAttempts = 0;
@@ -255,10 +411,11 @@ export class P2PShareHost {
       this.emitStatus();
       return;
     }
+
     this.seedingState = 'connecting';
     this.emitStatus();
 
-    const ws = new WebSocket(getSignalWsUrl());
+    const ws = new PollingSignalSocket(this.shareId, 'host', this.hostToken);
     this.ws = ws;
 
     ws.onopen = () => {
@@ -317,6 +474,13 @@ export class P2PShareHost {
         return;
       }
 
+      if (type === 'signal:ice-restart') {
+        const peerId = String(msg.peerId || '');
+        const slot = this.peers.get(peerId);
+        if (slot) void this.restartPeerIce(slot);
+        return;
+      }
+
       if (type === 'peer:left') {
         const peerId = String(msg.peerId || '');
         if (peerId) {
@@ -348,7 +512,12 @@ export class P2PShareHost {
       if (this.reconnectAttempts < 10) {
         const delayMs = Math.min(8000, 1500 * Math.pow(1.4, this.reconnectAttempts));
         this.reconnectAttempts += 1;
-        this.reconnectTimer = window.setTimeout(() => this.connectSignaling(), delayMs);
+        this.reconnectTimer = window.setTimeout(() => {
+          ws.onclose = null;
+          ws.onerror = null;
+          ws.close(1000, 'reconnecting');
+          this.connectSignaling();
+        }, delayMs);
       }
     };
   }
@@ -359,10 +528,10 @@ export class P2PShareHost {
       this.cleanupPeer(peerId);
     }
 
-    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const pc = new RTCPeerConnection({ iceServers: getConfiguredIceServers() });
     const dc = pc.createDataChannel('vela-p2p-file', { ordered: true });
     dc.binaryType = 'arraybuffer';
-    dc.bufferedAmountLowThreshold = BUFFER_LOW_THRESHOLD;
+    enableDataChannelHeartbeat(dc);
 
     const slot: HostPeerSlot = {
       peerId,
@@ -371,7 +540,10 @@ export class P2PShareHost {
       pendingIce: [],
       remoteDescSet: false,
       cancelled: false,
+      iceRestartAttempted: false,
+      iceRestartTimer: null,
       completedAck: false,
+      awaitingCompletionAck: false,
       ackTimer: null,
       sendQueue: Promise.resolve(),
     };
@@ -391,12 +563,17 @@ export class P2PShareHost {
     };
 
     pc.onconnectionstatechange = () => {
-      if (
-        pc.connectionState === 'failed' ||
-        pc.connectionState === 'disconnected' ||
-        pc.connectionState === 'closed'
-      ) {
+      if (pc.connectionState === 'connected' && slot.iceRestartTimer !== null) {
+        window.clearTimeout(slot.iceRestartTimer);
+        slot.iceRestartTimer = null;
+      } else if (pc.connectionState === 'closed') {
         this.cleanupPeer(peerId);
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
+        void this.restartPeerIce(slot);
       }
     };
 
@@ -417,11 +594,26 @@ export class P2PShareHost {
       try {
         const parsed = JSON.parse(e.data) as Record<string, unknown>;
         if (parsed.type === 'ack-complete') {
+          if (!slot.awaitingCompletionAck || slot.completedAck) return;
           slot.completedAck = true;
+          void fetch(apiUrl(`/api/shares/${encodeURIComponent(this.shareId)}/complete`), {
+            method: 'POST',
+            headers: { 'X-Delete-Token': this.hostToken },
+            cache: 'no-store',
+          })
+            .then((response) => {
+              if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+              }
+            })
+            .catch((error: unknown) => {
+              console.error(`Could not record completed share ${this.shareId}:`, error);
+            });
           this.cleanupPeer(peerId);
           return;
         }
         if (parsed.type === 'request-file' && this.shareType === 'folder') {
+          slot.awaitingCompletionAck = false;
           const requestedId = String(parsed.fileId || '').trim();
           const entry = this.filesById.get(requestedId);
           if (!entry) {
@@ -450,16 +642,37 @@ export class P2PShareHost {
     };
 
     try {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      this.sendSignal({
-        type: 'signal:offer',
-        shareId: this.shareId,
-        peerId,
-        sdp: pc.localDescription?.toJSON() ?? offer,
-      });
+      await this.createAndSendOffer(slot, false);
     } catch {
       this.cleanupPeer(peerId);
+    }
+  }
+
+  private async createAndSendOffer(slot: HostPeerSlot, iceRestart: boolean): Promise<void> {
+    const offer = await slot.pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+    await slot.pc.setLocalDescription(offer);
+    this.sendSignal({
+      type: 'signal:offer',
+      shareId: this.shareId,
+      peerId: slot.peerId,
+      sdp: slot.pc.localDescription?.toJSON() ?? offer,
+    });
+  }
+
+  private async restartPeerIce(slot: HostPeerSlot): Promise<void> {
+    if (this.destroyed || slot.cancelled || slot.iceRestartAttempted) return;
+    slot.iceRestartAttempted = true;
+    slot.iceRestartTimer = window.setTimeout(() => {
+      slot.iceRestartTimer = null;
+      if (slot.pc.iceConnectionState !== 'connected' && slot.pc.iceConnectionState !== 'completed') {
+        this.cleanupPeer(slot.peerId);
+      }
+    }, 10_000);
+    try {
+      slot.pc.restartIce();
+      await this.createAndSendOffer(slot, true);
+    } catch {
+      this.cleanupPeer(slot.peerId);
     }
   }
 
@@ -529,9 +742,7 @@ export class P2PShareHost {
         const plainBuffer = await readBlobSlice(file, byteStart, byteEnd);
         const frame = await encryptP2PFrame(this.aesKey, idx, plainBuffer);
 
-        if (dc.bufferedAmount > BUFFER_HIGH_WATERMARK) {
-          await waitForBufferDrain(dc);
-        }
+        await waitForBufferDrain(dc, frame.byteLength);
 
         if (this.destroyed || slot.cancelled || dc.readyState !== 'open') {
           return;
@@ -552,6 +763,7 @@ export class P2PShareHost {
 
       if (dc.readyState === 'open') {
         dc.send(JSON.stringify({ type: 'eof', fileId: entry.id, totalChunks }));
+        slot.awaitingCompletionAck = true;
       }
 
       if (closeAfterAck) {
@@ -586,6 +798,10 @@ export class P2PShareHost {
     if (slot.ackTimer !== null) {
       window.clearTimeout(slot.ackTimer);
       slot.ackTimer = null;
+    }
+    if (slot.iceRestartTimer !== null) {
+      window.clearTimeout(slot.iceRestartTimer);
+      slot.iceRestartTimer = null;
     }
     this.peers.delete(peerId);
     try {
@@ -683,11 +899,12 @@ export function downloadFileViaP2P(params: {
     } = params;
 
     let settled = false;
-    let ws: WebSocket | null = null;
+    let ws: PollingSignalSocket | null = null;
     let pc: RTCPeerConnection | null = null;
     let dc: RTCDataChannel | null = null;
     let peerId: string | null = null;
     let remoteDescSet = false;
+    let iceRestartRequested = false;
     const pendingIce: RTCIceCandidateInit[] = [];
     let connectTimeout: number | null = null;
 
@@ -752,7 +969,7 @@ export function downloadFileViaP2P(params: {
     }
 
     callbacks.onStage('Connecting to WebRTC signaling broker…');
-    ws = new WebSocket(getSignalWsUrl());
+    ws = new PollingSignalSocket(shareId, 'peer');
 
     connectTimeout = window.setTimeout(() => {
       fail('Direct peer-to-peer connection timed out. Ensure the sender tab is open and online.');
@@ -792,6 +1009,7 @@ export function downloadFileViaP2P(params: {
     const attachDataChannel = (channel: RTCDataChannel) => {
       dc = channel;
       channel.binaryType = 'arraybuffer';
+      enableDataChannelHeartbeat(channel);
 
       channel.onopen = () => {
         if (connectTimeout !== null) {
@@ -849,14 +1067,6 @@ export function downloadFileViaP2P(params: {
                   return;
                 }
 
-                try {
-                  if (channel.readyState === 'open') {
-                    channel.send(JSON.stringify({ type: 'ack-complete' }));
-                  }
-                } catch {
-                  // ignore
-                }
-
                 const elapsedMs = Math.max(10, performance.now() - transferStart);
                 const avgSpeedMBps = Number(
                   (receivedBytes / (1024 * 1024) / Math.max(0.02, elapsedMs / 1000)).toFixed(1)
@@ -874,6 +1084,9 @@ export function downloadFileViaP2P(params: {
 
                 if (writableStream) {
                   await writableStream.close();
+                  if (channel.readyState === 'open') {
+                    channel.send(JSON.stringify({ type: 'ack-complete' }));
+                  }
                   succeed({
                     blob: null,
                     savedToDisk: true,
@@ -902,6 +1115,9 @@ export function downloadFileViaP2P(params: {
                   }
                 }
 
+                if (channel.readyState === 'open') {
+                  channel.send(JSON.stringify({ type: 'ack-complete' }));
+                }
                 succeed({
                   blob,
                   savedToDisk: false,
@@ -959,7 +1175,7 @@ export function downloadFileViaP2P(params: {
 
     const ensurePeerConnection = (): RTCPeerConnection => {
       if (pc) return pc;
-      pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      pc = new RTCPeerConnection({ iceServers: getConfiguredIceServers() });
 
       pc.onicecandidate = (e) => {
         if (e.candidate && peerId && !settled) {
@@ -979,12 +1195,15 @@ export function downloadFileViaP2P(params: {
           callbacks.onIceState?.('Negotiating Direct ICE…');
         } else if (st === 'connected' || st === 'completed') {
           callbacks.onIceState?.('Direct P2P Connected');
-        } else if (st === 'failed') {
-          fail('Direct peer-to-peer NAT traversal failed on this network.');
+        } else if ((st === 'failed' || st === 'disconnected') && !iceRestartRequested && peerId) {
+          iceRestartRequested = true;
+          callbacks.onIceState?.('Recovering the direct ICE connection…');
+          sendSignal({ type: 'signal:ice-restart', shareId, peerId });
         }
       };
 
       pc.ondatachannel = (event) => {
+        enableDataChannelHeartbeat(event.channel);
         attachDataChannel(event.channel);
       };
 
@@ -1109,11 +1328,12 @@ export function downloadFolderSelectionViaP2P(params: {
 
     const totalBatchBytes = selectedEntries.reduce((sum, e) => sum + e.size, 0);
     let settled = false;
-    let ws: WebSocket | null = null;
+    let ws: PollingSignalSocket | null = null;
     let pc: RTCPeerConnection | null = null;
     let dc: RTCDataChannel | null = null;
     let peerId: string | null = null;
     let remoteDescSet = false;
+    let iceRestartRequested = false;
     const pendingIce: RTCIceCandidateInit[] = [];
     let connectTimeout: number | null = null;
 
@@ -1179,7 +1399,7 @@ export function downloadFolderSelectionViaP2P(params: {
     }
 
     callbacks.onStage('Connecting to WebRTC signaling broker…');
-    ws = new WebSocket(getSignalWsUrl());
+    ws = new PollingSignalSocket(shareId, 'peer');
 
     connectTimeout = window.setTimeout(() => {
       fail('Direct peer-to-peer connection timed out. Ensure the sender tab is open and online.');
@@ -1261,6 +1481,7 @@ export function downloadFolderSelectionViaP2P(params: {
     const attachDataChannel = (channel: RTCDataChannel) => {
       dc = channel;
       channel.binaryType = 'arraybuffer';
+      enableDataChannelHeartbeat(channel);
 
       channel.onopen = () => {
         if (connectTimeout !== null) {
@@ -1417,7 +1638,7 @@ export function downloadFolderSelectionViaP2P(params: {
 
     const ensurePeerConnection = (): RTCPeerConnection => {
       if (pc) return pc;
-      pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      pc = new RTCPeerConnection({ iceServers: getConfiguredIceServers() });
 
       pc.onicecandidate = (e) => {
         if (e.candidate && peerId && !settled) {
@@ -1437,12 +1658,15 @@ export function downloadFolderSelectionViaP2P(params: {
           callbacks.onIceState?.('Negotiating Direct ICE…');
         } else if (st === 'connected' || st === 'completed') {
           callbacks.onIceState?.('Direct P2P Connected');
-        } else if (st === 'failed') {
-          fail('Direct peer-to-peer NAT traversal failed on this network.');
+        } else if ((st === 'failed' || st === 'disconnected') && !iceRestartRequested && peerId) {
+          iceRestartRequested = true;
+          callbacks.onIceState?.('Recovering the direct ICE connection…');
+          sendSignal({ type: 'signal:ice-restart', shareId, peerId });
         }
       };
 
       pc.ondatachannel = (event) => {
+        enableDataChannelHeartbeat(event.channel);
         attachDataChannel(event.channel);
       };
 
@@ -2038,10 +2262,10 @@ export class ServerlessP2PHost implements P2PHostHandle {
       return null;
     }
     try {
-      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      const pc = new RTCPeerConnection({ iceServers: getConfiguredIceServers() });
       const dc = pc.createDataChannel('vela-p2p-file', { ordered: true });
       dc.binaryType = 'arraybuffer';
-      dc.bufferedAmountLowThreshold = BUFFER_LOW_THRESHOLD;
+      enableDataChannelHeartbeat(dc);
 
       this.pc = pc;
       this.dc = dc;
@@ -2144,9 +2368,7 @@ export class ServerlessP2PHost implements P2PHostHandle {
         const byteEnd = Math.min(file.size, byteStart + P2P_CHUNK_SIZE_BYTES);
         const plainBuffer = await readBlobSlice(file, byteStart, byteEnd);
         const frame = await encryptP2PFrame(this.aesKey, idx, plainBuffer);
-        if (dc.bufferedAmount > BUFFER_HIGH_WATERMARK) {
-          await waitForBufferDrain(dc);
-        }
+        await waitForBufferDrain(dc, frame.byteLength);
         if (this.destroyed || dc.readyState !== 'open') return;
         dc.send(frame);
         bytesSent = byteEnd;
@@ -2210,7 +2432,7 @@ export async function startServerlessReceiverSession(params: {
   callbacks: P2PDownloadCallbacks;
 }): Promise<{ answerToken: string; completion: Promise<P2PDownloadResult> }> {
   const offerDesc = JSON.parse(params.sdpOfferJson) as RTCSessionDescriptionInit;
-  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  const pc = new RTCPeerConnection({ iceServers: getConfiguredIceServers() });
 
   const completion = new Promise<P2PDownloadResult>((resolve, reject) => {
     let settled = false;
@@ -2239,6 +2461,7 @@ export async function startServerlessReceiverSession(params: {
     pc.ondatachannel = (event) => {
       const channel = event.channel;
       channel.binaryType = 'arraybuffer';
+      enableDataChannelHeartbeat(channel);
       channel.onopen = () => {
         transferStart = performance.now();
         lastProgressReport = transferStart;

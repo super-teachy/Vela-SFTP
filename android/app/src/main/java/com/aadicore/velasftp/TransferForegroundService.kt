@@ -202,6 +202,7 @@ class TransferForegroundService : Service() {
     private val lockGuard = Any()
     private val serverGuard = Any()
     private val activeTransfersCount = AtomicInteger(0)
+    private val activeShareSessionsCount = AtomicInteger(0)
     private val activeTransferJobs = ConcurrentHashMap<String, Job>()
     private val serverHandleBytes = ConcurrentHashMap<String, AtomicLong>()
     private val serviceStartedAtMs = System.currentTimeMillis()
@@ -321,6 +322,7 @@ class TransferForegroundService : Service() {
         activeTransferJobs.values.forEach { it.cancel() }
         activeTransferJobs.clear()
         activeTransfersCount.set(0)
+        activeShareSessionsCount.set(0)
         stopServerInternal()
         releaseLocks()
         if (isForegroundActive) {
@@ -332,7 +334,7 @@ class TransferForegroundService : Service() {
 
     private fun maybeIdleOrStop() {
         val runningServer = synchronized(serverGuard) { sshServer?.isStarted == true }
-        if (activeTransfersCount.get() <= 0) {
+        if (activeTransfersCount.get() <= 0 && activeShareSessionsCount.get() <= 0) {
             if (runningServer) {
                 val port = synchronized(serverGuard) { sshServer?.port ?: DEFAULT_SFTP_PORT }
                 showOrUpdateForegroundNotification(
@@ -521,6 +523,7 @@ class TransferForegroundService : Service() {
         val (cpuHeld, netHeld) = synchronized(lockGuard) {
             (wakeLock?.isHeld == true) to (wifiLock?.isHeld == true)
         }
+
         return ServiceHealthStatus(
             running = activeInstance != null,
             foregroundActive = isForegroundActive,
@@ -531,6 +534,24 @@ class TransferForegroundService : Service() {
             sftpServerPort = serverStatus.port,
             startedAtMs = serviceStartedAtMs,
         )
+    }
+
+    fun setActiveShareSessions(count: Int) {
+        activeShareSessionsCount.set(count.coerceAtLeast(0))
+        if (activeShareSessionsCount.get() > 0) {
+            serviceScope.launch {
+                showOrUpdateForegroundNotification(
+                    title = "Vela SFTP — Active Transfer",
+                    text = "Keeping ${activeShareSessionsCount.get()} active share(s) available",
+                    progress = 0,
+                    max = 0,
+                    indeterminate = true,
+                )
+                acquireLocks()
+            }
+        } else {
+            maybeIdleOrStop()
+        }
     }
 
     suspend fun executeBatchSftpSend(request: SftpBatchRequest): SftpBatchResult {
@@ -1414,13 +1435,8 @@ class TransferForegroundService : Service() {
 
             val wifiManager = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
             if (wifiManager != null) {
-                val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                } else {
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                }
                 val netLock = wifiLock ?: wifiManager.createWifiLock(
-                    lockMode,
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF,
                     WIFI_LOCK_TAG,
                 ).apply {
                     setReferenceCounted(false)

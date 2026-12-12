@@ -26,7 +26,7 @@ export async function pruneStaleChunkDirectories(
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
       throw error;
     }
-    if (now - metadata.mtimeMs <= maxAgeMs) continue;
+    if (maxAgeMs > 0 && now - metadata.mtimeMs <= maxAgeMs) continue;
 
     await rm(entryPath, { recursive: entry.isDirectory(), force: true });
     removed += 1;

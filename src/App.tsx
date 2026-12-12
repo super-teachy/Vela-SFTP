@@ -47,7 +47,6 @@ import {
   writeNfcPairingPayload,
 } from './lib/proximityRadio';
 import {
-  FOLDER_HIGH_SECURITY_PBKDF2_ITERATIONS,
   STANDARD_PBKDF2_ITERATIONS,
   collectDroppedFiles,
   computeSha256,
@@ -452,6 +451,7 @@ export default function App() {
   );
   const [localSftpServer, setLocalSftpServer] = useState<LocalSftpServerInfo | null>(null);
   const [isStartingLocalServer, setIsStartingLocalServer] = useState(false);
+  const nativeKeepAliveShareIdsRef = useRef<Set<string>>(new Set());
   const [bleScannedPeers, setBleScannedPeers] = useState<BlePeer[]>([]);
   const [isBleAdvertising, setIsBleAdvertising] = useState(false);
   const [nativeDropFiles, setNativeDropFiles] = useState<PickedDocumentFile[]>([]);
@@ -962,7 +962,7 @@ export default function App() {
       .catch(() => {});
 
     let peerDiscoveredHandle: { remove: () => Promise<void> } | null = null;
-    void VelaNative.addListener('peerDiscovered', (peer) => {
+    const handleNsdPeerFound = (peer: NsdPeer) => {
       if (!peer.hostIp) return;
       setNsdPeers((prev) => {
         const key = peer.serviceName || `${peer.hostIp}:${peer.sftpPort}`;
@@ -972,9 +972,17 @@ export default function App() {
         return [{ ...peer, lastSeenAt: peer.lastSeenAt || Date.now() }, ...filtered];
       });
       setLastScannedAt(Date.now());
-    })
+    };
+    void VelaNative.addListener('peerFound', handleNsdPeerFound)
       .then((h) => {
         peerDiscoveredHandle = h;
+      })
+      .catch(() => {});
+
+    let legacyPeerDiscoveredHandle: { remove: () => Promise<void> } | null = null;
+    void VelaNative.addListener('peerDiscovered', handleNsdPeerFound)
+      .then((h) => {
+        legacyPeerDiscoveredHandle = h;
       })
       .catch(() => {});
 
@@ -1017,12 +1025,41 @@ export default function App() {
       void blePeerHandle?.remove().catch(() => {});
       void bleHandshakeHandle?.remove().catch(() => {});
       void peerDiscoveredHandle?.remove().catch(() => {});
+      void legacyPeerDiscoveredHandle?.remove().catch(() => {});
       void peerLostHandle?.remove().catch(() => {});
       nsdDiscoveryActiveRef.current = false;
       void VelaNative.stopDiscovery({ unregister: false }).catch(() => {});
       void VelaNative.stopBleAdvertise().catch(() => {});
     };
   }, [showToast]);
+
+  useEffect(() => {
+    if (!isVelaNativeAvailable()) return;
+
+    const nextShareIds = new Set(
+      globalShares
+        .filter((share) => share.transport !== 'webrtc-serverless')
+        .map((share) => share.shareId)
+    );
+    const previousShareIds = nativeKeepAliveShareIdsRef.current;
+    for (const shareId of nextShareIds) {
+      if (previousShareIds.has(shareId)) continue;
+      void VelaNative.startShareKeepAlive({
+        shareId,
+        deviceName,
+        port: localSftpServer?.port || 2222,
+      }).catch((error: unknown) => {
+        console.error(`Could not keep Android share ${shareId} active:`, error);
+      });
+    }
+    for (const shareId of previousShareIds) {
+      if (nextShareIds.has(shareId)) continue;
+      void VelaNative.stopShareKeepAlive({ shareId }).catch((error: unknown) => {
+        console.error(`Could not release Android share ${shareId}:`, error);
+      });
+    }
+    nativeKeepAliveShareIdsRef.current = nextShareIds;
+  }, [deviceName, globalShares, localSftpServer?.port]);
 
   // Bootstrap on mount: probe link, check URL ?pair=CODE, or start relay session only when configured/web
   useEffect(() => {
@@ -3265,7 +3302,10 @@ export default function App() {
       try {
         const p2pShare = await import('./lib/p2pShare');
         const { expiresInMinutes, maxDownloads, passphrase } = options;
-        const { key: fileKey, keyBase64Url } = await generateGlobalShareKey();
+        if (passphrase.length < 4 || passphrase.length > 12) {
+          throw new Error('Password / PIN must be between 4 and 12 characters.');
+        }
+        const { key: fileKey } = await generateGlobalShareKey();
 
         let shareName = '';
         let totalSize = 0;
@@ -3346,11 +3386,7 @@ export default function App() {
           }
         }
 
-        let fragmentSecret = keyBase64Url;
-        const pbkdf2Iterations =
-          options.shareType === 'folder'
-            ? FOLDER_HIGH_SECURITY_PBKDF2_ITERATIONS
-            : STANDARD_PBKDF2_ITERATIONS;
+        const pbkdf2Iterations = 600_000;
 
         let passphrasePayload: {
           passphraseProtected: boolean;
@@ -3363,14 +3399,13 @@ export default function App() {
           pbkdf2Iterations,
         };
 
-        if (passphrase.length > 0 || options.shareType === 'folder') {
+        if (passphrase.length >= 4 && passphrase.length <= 12) {
           setShareUploadStage(
             options.shareType === 'folder'
-              ? 'Hardening folder key with 310,000 PBKDF2-SHA256 iterations…'
+              ? 'Hardening share key with 600,000 PBKDF2-SHA256 iterations…'
               : 'Wrapping P2P file key with PBKDF2-SHA256…'
           );
           const wrapped = await wrapShareKeyWithPassphrase(fileKey, passphrase, pbkdf2Iterations);
-          fragmentSecret = wrapped.fragmentToken;
           passphrasePayload = {
             passphraseProtected: true,
             pbkdf2Iterations: wrapped.pbkdf2Iterations,
@@ -3381,6 +3416,9 @@ export default function App() {
         }
 
         const shouldAttemptSignaling = !isCapacitorNative() || hasConfiguredServerUrl();
+        if (!shouldAttemptSignaling) {
+          throw new Error('Configure a Signaling Relay URL in Settings before creating a share.');
+        }
         let signalingShare: {
           shareId: string;
           deleteToken: string;
@@ -3390,7 +3428,7 @@ export default function App() {
         if (shouldAttemptSignaling) {
           setShareUploadStage('Registering WebRTC signaling room (0 bytes uploaded)…');
           try {
-            const createRes = await fetch(apiUrl('/api/shares'), {
+            const createRes = await fetch(apiUrl('/api/signal/create'), {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
@@ -3408,6 +3446,7 @@ export default function App() {
                 expiresInMinutes,
                 maxDownloads,
                 ...passphrasePayload,
+                passwordOnly: true,
                 ...encryptedManifestPayload,
               }),
             });
@@ -3432,20 +3471,23 @@ export default function App() {
             if (err instanceof Error && err.message.includes('Wi-Fi 5+')) {
               throw err;
             }
-            // Fall through cleanly to Serverless WebRTC #fragment link generation
+            throw new Error(
+              err instanceof Error
+                ? `Signaling relay could not create the share: ${err.message}`
+                : 'Signaling relay could not create the share.'
+            );
           }
         }
 
         if (signalingShare) {
           const { shareId, deleteToken, expiresAt } = signalingShare;
-          const shareUrl = `${shareBaseUrl()}?s=${encodeURIComponent(
-            shareId
-          )}#k=${encodeURIComponent(fragmentSecret)}`;
+          const shareUrl = `${shareBaseUrl()}?s=${encodeURIComponent(shareId)}`;
 
           const record: GlobalShareRecord = {
             shareId,
             deleteToken,
             shareUrl,
+            sharePassword: passphrase,
             shareType: options.shareType,
             name: shareName,
             size: totalSize,
@@ -3455,7 +3497,7 @@ export default function App() {
             totalChunks,
             sha256,
             passphraseProtected: passphrasePayload.passphraseProtected,
-            highSecurityPassword: options.shareType === 'folder',
+            passwordOnly: true,
             pbkdf2Iterations,
             maxDownloads,
             downloadCount: 0,
@@ -3533,117 +3575,9 @@ export default function App() {
           return;
         }
 
-        // Self-contained Serverless WebRTC P2P Fallback (STUN offer + metadata encoded in #p2p=...)
-        setShareUploadStage('Gathering STUN ICE candidates for serverless WebRTC link…');
-        const shareId = `p2p_${crypto.randomUUID().slice(0, 10)}`;
-        const createdAt = Date.now();
-        const expiresAt =
-          expiresInMinutes && expiresInMinutes > 0
-            ? createdAt + expiresInMinutes * 60_000
-            : null;
-
-        const serverlessHost = new p2pShare.ServerlessP2PHost({
-          shareType: options.shareType,
-          file: options.shareType === 'file' ? options.file : undefined,
-          sha256,
-          folderEntries: folderHostEntries,
-          aesKey: fileKey,
-          callbacks: {
-            onStatusChange: (status) => {
-              setGlobalShares((prev) =>
-                prev.map((s) =>
-                  s.shareId === shareId
-                    ? {
-                        ...s,
-                        seedingState: status.seedingState,
-                        activePeers: status.activePeers,
-                        liveProgress: status.liveProgress,
-                        liveSpeedMBps: status.liveSpeedMBps,
-                        liveFileName: status.liveFileName,
-                      }
-                    : s
-                )
-              );
-            },
-          },
-        });
-        const sdpOffer = await serverlessHost.prepareOffer();
-        const encodedPayload = await p2pShare.encodeServerlessSharePayload({
-          v: 1,
-          mode: 'serverless-p2p',
-          shareId,
-          shareType: options.shareType,
-          name: shareName,
-          mimeType,
-          size: totalSize,
-          fileCount,
-          chunkSizeBytes: P2P_CHUNK_SIZE_BYTES,
-          totalChunks,
-          sha256,
-          createdAt,
-          expiresAt,
-          maxDownloads,
-          passphraseProtected: passphrasePayload.passphraseProtected,
-          pbkdf2Iterations,
-          pbkdf2SaltBase64: passphrasePayload.pbkdf2SaltBase64 ?? null,
-          wrappedKeyBase64: passphrasePayload.wrappedKeyBase64 ?? null,
-          wrapIvBase64: passphrasePayload.wrapIvBase64 ?? null,
-          encryptedManifestBase64: encryptedManifestPayload.encryptedManifestBase64 ?? null,
-          manifestIvBase64: encryptedManifestPayload.manifestIvBase64 ?? null,
-          sdpOffer,
-        });
-
-        const shareUrl = `${shareBaseUrl()}?s=${encodeURIComponent(
-          shareId
-        )}#k=${encodeURIComponent(fragmentSecret)}&p2p=${encodeURIComponent(encodedPayload)}`;
-
-        const serverlessRecord: GlobalShareRecord = {
-          shareId,
-          deleteToken: 'serverless-local',
-          shareUrl,
-          shareType: options.shareType,
-          name: shareName,
-          size: totalSize,
-          fileCount,
-          mimeType,
-          chunkSizeBytes: P2P_CHUNK_SIZE_BYTES,
-          totalChunks,
-          sha256,
-          passphraseProtected: passphrasePayload.passphraseProtected,
-          highSecurityPassword: options.shareType === 'folder',
-          pbkdf2Iterations,
-          maxDownloads,
-          downloadCount: 0,
-          createdAt,
-          expiresAt,
-          transport: 'webrtc-serverless',
-          seedingState: 'serverless-ready',
-          activePeers: 0,
-          liveProgress: 0,
-          liveSpeedMBps: 0,
-          liveFileName: null,
-          serverlessOfferReady: Boolean(sdpOffer),
-        };
-
-        p2pHostsRef.current.set(shareId, serverlessHost);
-        setGlobalShares((prev) => [serverlessRecord, ...prev]);
-
-        try {
-          await navigator.clipboard.writeText(shareUrl);
-          showToast(
-            shouldAttemptSignaling
-              ? `Signaling server offline — created & copied serverless WebRTC link for ${shareName}`
-              : `Serverless WebRTC P2P link created & copied for ${shareName}`
-          );
-        } catch {
-          showToast(
-            shouldAttemptSignaling
-              ? `Signaling server offline — serverless WebRTC link ready for ${shareName}`
-              : `Serverless WebRTC P2P link ready for ${shareName}`
-          );
-        }
+        throw new Error('Signaling relay did not return a share ID.');
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to create direct P2P share link.');
+        throw err instanceof Error ? err : new Error('Failed to create direct P2P share link.');
       } finally {
         setIsCreatingShare(false);
         setShareUploadStage('');

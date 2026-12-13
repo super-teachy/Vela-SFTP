@@ -1,9 +1,12 @@
 import { Capacitor } from '@capacitor/core';
 
 const SERVER_URL_STORAGE_KEY = 'vela-sftp-relay-url';
+const FIREBASE_SIGNAL_URL_STORAGE_KEY = 'vela-sftp-firebase-rtdb-url';
 const PUBLIC_RECEIVER_URL_STORAGE_KEY = 'vela-sftp-public-receiver-url';
 const TURN_CONFIG_STORAGE_KEY = 'vela-sftp-turn-config';
 export const DEFAULT_PUBLIC_RECEIVER_URL = 'https://super-teachy.github.io/Vela-SFTP/';
+
+export type ActiveSignalingMode = 'node' | 'firebase' | 'same-origin' | 'mqtt';
 
 export interface TurnServerConfig {
   urls: string;
@@ -148,11 +151,12 @@ export function hasExplicitSavedServerUrl(): boolean {
 }
 
 export function hasConfiguredServerUrl(): boolean {
-  return Boolean(getSavedServerUrl());
+  const saved = getSavedServerUrl();
+  return Boolean(saved && !isFirebaseRtdbUrl(saved));
 }
 
 export function shouldUseServerlessFallback(): boolean {
-  return isCapacitorNative() && !hasConfiguredServerUrl();
+  return isCapacitorNative() && !hasConfiguredSignaling();
 }
 
 export function saveServerUrl(raw: string): string {
@@ -167,6 +171,96 @@ export function saveServerUrl(raw: string): string {
     // ignore storage errors
   }
   return normalized;
+}
+
+export function isFirebaseRtdbUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host.endsWith('.firebaseio.com') ||
+      host.endsWith('.firebasedatabase.app')
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeFirebaseRtdbUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    if (!isFirebaseRtdbUrl(parsed.origin)) return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+export function getSavedFirebaseSignalUrl(): string {
+  try {
+    const saved = localStorage.getItem(FIREBASE_SIGNAL_URL_STORAGE_KEY) || '';
+    const normalized = normalizeFirebaseRtdbUrl(saved);
+    if (normalized) return normalized;
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    const envUrl = import.meta.env?.VITE_FIREBASE_SIGNAL_URL;
+    if (typeof envUrl === 'string') {
+      return normalizeFirebaseRtdbUrl(envUrl);
+    }
+  } catch {
+    // ignore env lookup errors
+  }
+  return '';
+}
+
+export function saveFirebaseSignalUrl(raw: string): string {
+  const normalized = normalizeFirebaseRtdbUrl(raw);
+  try {
+    if (normalized) {
+      localStorage.setItem(FIREBASE_SIGNAL_URL_STORAGE_KEY, normalized);
+    } else {
+      localStorage.removeItem(FIREBASE_SIGNAL_URL_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return normalized;
+}
+
+export function getActiveFirebaseSignalBaseUrl(): string {
+  const savedServer = getSavedServerUrl();
+  if (savedServer && isFirebaseRtdbUrl(savedServer)) {
+    return savedServer;
+  }
+  return getSavedFirebaseSignalUrl();
+}
+
+export function getActiveSignalingMode(): ActiveSignalingMode {
+  const savedServer = getSavedServerUrl();
+  if (savedServer) {
+    return isFirebaseRtdbUrl(savedServer) ? 'firebase' : 'node';
+  }
+  if (getSavedFirebaseSignalUrl()) {
+    return 'firebase';
+  }
+  if (typeof window !== 'undefined' && !isCapacitorNative()) {
+    const host = window.location.hostname.toLowerCase();
+    if (!host.endsWith('github.io')) {
+      return 'same-origin';
+    }
+  }
+  return 'mqtt';
+}
+
+export function hasConfiguredSignaling(): boolean {
+  return true;
 }
 
 export function getSavedTurnServerConfig(): TurnServerConfig {
@@ -210,6 +304,7 @@ export function getConfiguredIceServers(): RTCIceServer[] {
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:global.stun.twilio.com:3478' },
   ];
   const turn = getSavedTurnServerConfig();
   if (turn.urls) {

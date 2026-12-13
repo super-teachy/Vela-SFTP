@@ -1,14 +1,28 @@
 import {
   DEFAULT_PUBLIC_RECEIVER_URL,
   apiUrl,
+  getActiveFirebaseSignalBaseUrl,
+  getActiveSignalingMode,
   getDefaultPublicReceiverUrl,
-  hasConfiguredServerUrl,
+  hasConfiguredSignaling,
   isCapacitorNative,
   getConfiguredIceServers,
   shareBaseUrl,
+  wsUrl,
 } from './serverConfig';
 
 export { DEFAULT_PUBLIC_RECEIVER_URL, getDefaultPublicReceiverUrl, shareBaseUrl };
+import {
+  clearMqttShareMeta,
+  connectMqttBroker,
+  decryptMqttPayload,
+  encryptMqttPayload,
+  fetchMqttShareMeta,
+  mqttSignalTopic,
+  publishMqttShareMeta,
+  type MqttConnection,
+} from './mqttSignal';
+export { clearMqttShareMeta, fetchMqttShareMeta };
 import { computeSha256, formatFileReadError, readBlobSlice } from './sftpCrypto';
 import type {
   FolderManifestEntry,
@@ -43,16 +57,19 @@ export interface DiskWritableStream {
 export async function tryOpenDiskSaveStream(
   suggestedName: string
 ): Promise<{ stream: DiskWritableStream | null; cancelled: boolean }> {
-  const win = window as unknown as {
-    showSaveFilePicker?: (opts: { suggestedName: string }) => Promise<{
-      createWritable: () => Promise<DiskWritableStream>;
-    }>;
-  };
-
-  if (typeof win.showSaveFilePicker !== 'function') {
+  if (typeof window === 'undefined' || isCapacitorNative()) {
     return { stream: null, cancelled: false };
   }
   try {
+    const win = window as unknown as {
+      showSaveFilePicker?: (opts: { suggestedName: string }) => Promise<{
+        createWritable: () => Promise<DiskWritableStream>;
+      }>;
+    };
+
+    if (typeof win.showSaveFilePicker !== 'function') {
+      return { stream: null, cancelled: false };
+    }
     const handle = await win.showSaveFilePicker({ suggestedName });
     const stream = await handle.createWritable();
     return { stream, cancelled: false };
@@ -69,7 +86,197 @@ const BUFFER_HIGH_WATERMARK = 1024 * 1024; // 1 MB
 const BUFFER_LOW_THRESHOLD = 256 * 1024; // 256 KB
 const DATA_CHANNEL_HEARTBEAT_MS = 2_000;
 
-class PollingSignalSocket {
+export interface SignalSocketLike {
+  readyState: number;
+  onopen: ((event: Event) => void) | null;
+  onmessage: ((event: MessageEvent<string>) => void) | null;
+  onerror: ((event: Event) => void) | null;
+  onclose: ((event: CloseEvent) => void) | null;
+  send(raw: string): void;
+  close(code?: number, reason?: string): void;
+}
+
+const SHORT_SHARE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+const FIREBASE_ROOM_TTL_MS = 30 * 60 * 1000;
+
+function randomShareId(length = 6): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  let id = '';
+  for (let i = 0; i < length; i++) {
+    id += SHORT_SHARE_ALPHABET[bytes[i] % SHORT_SHARE_ALPHABET.length];
+  }
+  return id;
+}
+
+function randomHexToken(byteLen = 24): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(byteLen));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function firebaseBase(): string {
+  const base = getActiveFirebaseSignalBaseUrl();
+  if (!base) {
+    throw new Error('Firebase Realtime Database signaling URL is not configured.');
+  }
+  return base.replace(/\/+$/, '');
+}
+
+export interface FirebaseShareCreatePayload {
+  shareType: GlobalShareType;
+  name: string;
+  mimeType: string;
+  size: number;
+  fileCount: number;
+  chunkSizeBytes: number;
+  totalChunks: number;
+  sha256: string;
+  expiresInMinutes: number | null;
+  maxDownloads: number;
+  passphraseProtected: boolean;
+  passwordOnly?: boolean;
+  pbkdf2Iterations?: number;
+  pbkdf2SaltBase64?: string;
+  wrappedKeyBase64?: string;
+  wrapIvBase64?: string;
+  encryptedManifestBase64?: string;
+  manifestIvBase64?: string;
+}
+
+export async function createFirebaseShareRoom(
+  payload: FirebaseShareCreatePayload
+): Promise<{ shareId: string; deleteToken: string; expiresAt: number | null }> {
+  const base = firebaseBase();
+  const shareId = randomShareId(6);
+  const deleteToken = randomHexToken(24);
+  const now = Date.now();
+  const expiresAt =
+    typeof payload.expiresInMinutes === 'number' && payload.expiresInMinutes > 0
+      ? now + payload.expiresInMinutes * 60_000
+      : now + FIREBASE_ROOM_TTL_MS;
+
+  const record = {
+    shareId,
+    deleteToken,
+    shareType: payload.shareType,
+    name: payload.name,
+    mimeType: payload.mimeType,
+    size: payload.size,
+    fileCount: payload.fileCount,
+    chunkSizeBytes: payload.chunkSizeBytes,
+    totalChunks: payload.totalChunks,
+    sha256: payload.sha256,
+    cipher:
+      payload.shareType === 'folder'
+        ? 'AES-256-GCM + PBKDF2-600k + WebRTC DTLS'
+        : 'AES-256-GCM + PBKDF2-600k + WebRTC DTLS',
+    transport: 'webrtc-p2p',
+    passphraseProtected: payload.passphraseProtected,
+    passwordOnly: true,
+    pbkdf2Iterations: payload.pbkdf2Iterations ?? 600_000,
+    pbkdf2SaltBase64: payload.pbkdf2SaltBase64 ?? null,
+    wrappedKeyBase64: payload.wrappedKeyBase64 ?? null,
+    wrapIvBase64: payload.wrapIvBase64 ?? null,
+    encryptedManifestBase64: payload.encryptedManifestBase64 ?? null,
+    manifestIvBase64: payload.manifestIvBase64 ?? null,
+    maxDownloads: payload.maxDownloads,
+    downloadCount: 0,
+    createdAt: now,
+    expiresAt,
+    hostOnline: false,
+  };
+
+  const res = await fetch(`${base}/vela_shares/${encodeURIComponent(shareId)}.json`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(record),
+  });
+  if (!res.ok) {
+    throw new Error(`Firebase RTDB signaling create failed (HTTP ${res.status}).`);
+  }
+  return { shareId, deleteToken, expiresAt };
+}
+
+export async function fetchFirebaseShareMeta(shareId: string): Promise<GlobalSharePublicMeta> {
+  const base = firebaseBase();
+  const res = await fetch(`${base}/vela_shares/${encodeURIComponent(shareId)}.json`, {
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    throw new Error(`Firebase RTDB lookup failed (HTTP ${res.status}).`);
+  }
+  const data = (await res.json()) as Record<string, unknown> | null;
+  if (!data || typeof data !== 'object') {
+    throw new Error('This direct P2P share link has expired, been revoked, or reached its download limit.');
+  }
+  const expiresAt = typeof data.expiresAt === 'number' ? data.expiresAt : null;
+  const maxDownloads = typeof data.maxDownloads === 'number' ? data.maxDownloads : 0;
+  const downloadCount = typeof data.downloadCount === 'number' ? data.downloadCount : 0;
+  if ((expiresAt !== null && Date.now() > expiresAt) || (maxDownloads > 0 && downloadCount >= maxDownloads)) {
+    throw new Error('This direct P2P share link has expired or reached its maximum downloads.');
+  }
+  const peersObj = (data.peers && typeof data.peers === 'object' ? data.peers : {}) as Record<string, unknown>;
+  return {
+    shareId: String(data.shareId || shareId),
+    shareType: data.shareType === 'folder' ? 'folder' : 'file',
+    name: String(data.name || 'shared-file'),
+    size: Number(data.size || 0),
+    fileCount: Number(data.fileCount || 1),
+    mimeType: String(data.mimeType || 'application/octet-stream'),
+    chunkSizeBytes: Number(data.chunkSizeBytes || P2P_CHUNK_SIZE_BYTES),
+    totalChunks: Number(data.totalChunks || 1),
+    sha256: String(data.sha256 || ''),
+    cipher: String(data.cipher || 'AES-256-GCM + WebRTC DTLS'),
+    transport: 'webrtc-p2p',
+    senderOnline: Boolean(data.hostOnline),
+    activePeers: Object.keys(peersObj).length,
+    passphraseProtected: Boolean(data.passphraseProtected),
+    passwordOnly: true,
+    pbkdf2Iterations: typeof data.pbkdf2Iterations === 'number' ? data.pbkdf2Iterations : 600_000,
+    pbkdf2SaltBase64: typeof data.pbkdf2SaltBase64 === 'string' ? data.pbkdf2SaltBase64 : null,
+    wrappedKeyBase64: typeof data.wrappedKeyBase64 === 'string' ? data.wrappedKeyBase64 : null,
+    wrapIvBase64: typeof data.wrapIvBase64 === 'string' ? data.wrapIvBase64 : null,
+    encryptedManifestBase64:
+      typeof data.encryptedManifestBase64 === 'string' ? data.encryptedManifestBase64 : null,
+    manifestIvBase64: typeof data.manifestIvBase64 === 'string' ? data.manifestIvBase64 : null,
+    maxDownloads,
+    downloadCount,
+    createdAt: Number(data.createdAt || Date.now()),
+    expiresAt,
+  };
+}
+
+export async function recordFirebaseShareDownload(
+  shareId: string
+): Promise<{ downloadCount: number; burned: boolean }> {
+  const base = firebaseBase();
+  const url = `${base}/vela_shares/${encodeURIComponent(shareId)}.json`;
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) return { downloadCount: 0, burned: false };
+  const data = (await res.json()) as { downloadCount?: number; maxDownloads?: number } | null;
+  if (!data) return { downloadCount: 0, burned: true };
+  const nextCount = (Number(data.downloadCount) || 0) + 1;
+  const maxDownloads = Number(data.maxDownloads) || 0;
+  const burned = maxDownloads > 0 && nextCount >= maxDownloads;
+  if (burned) {
+    await fetch(url, { method: 'DELETE' }).catch(() => {});
+  } else {
+    await fetch(url, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ downloadCount: nextCount }),
+    }).catch(() => {});
+  }
+  return { downloadCount: nextCount, burned };
+}
+
+export async function deleteFirebaseShareRoom(shareId: string): Promise<void> {
+  const base = firebaseBase();
+  await fetch(`${base}/vela_shares/${encodeURIComponent(shareId)}.json`, {
+    method: 'DELETE',
+  }).catch(() => {});
+}
+
+class PollingSignalSocket implements SignalSocketLike {
   readyState = 0;
   onopen: ((event: Event) => void) | null = null;
   onmessage: ((event: MessageEvent<string>) => void) | null = null;
@@ -194,6 +401,577 @@ class PollingSignalSocket {
   }
 }
 
+class FirebaseRtdbSignalSocket implements SignalSocketLike {
+  readyState = 0;
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent<string>) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+
+  private readonly shareId: string;
+  private readonly role: 'host' | 'peer';
+  private peerId = '';
+  private closed = false;
+  private pollTimer: number | null = null;
+  private sendQueue: Promise<void> = Promise.resolve();
+  private failures = 0;
+
+  private readonly seenPeers = new Set<string>();
+  private readonly seenAnswers = new Map<string, string>();
+  private readonly seenPeerIce = new Set<string>();
+  private readonly seenIceRestarts = new Map<string, number>();
+  private seenOfferSdp = '';
+  private readonly seenHostIce = new Set<string>();
+
+  constructor(shareId: string, role: 'host' | 'peer') {
+    this.shareId = shareId;
+    this.role = role;
+    window.setTimeout(() => {
+      if (this.closed) return;
+      this.readyState = 1;
+      this.onopen?.(new Event('open'));
+      void this.poll();
+    }, 0);
+  }
+
+  send(raw: string): void {
+    if (this.closed || this.readyState !== 1) return;
+    this.sendQueue = this.sendQueue
+      .then(async () => {
+        const base = firebaseBase();
+        const msg = JSON.parse(raw) as Record<string, unknown>;
+        const type = String(msg.type || '');
+        const sharePath = `${base}/vela_shares/${encodeURIComponent(this.shareId)}`;
+
+        if (this.role === 'host' && type === 'host:register') {
+          const res = await fetch(`${sharePath}.json`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ hostOnline: true, updatedAt: Date.now() }),
+          });
+          if (!res.ok) throw new Error(`Firebase host register failed (HTTP ${res.status}).`);
+          this.dispatch({ type: 'host:registered', shareId: this.shareId });
+          this.failures = 0;
+          return;
+        }
+
+        if (this.role === 'peer' && type === 'peer:join') {
+          this.peerId = crypto.randomUUID();
+          const res = await fetch(
+            `${sharePath}/peers/${encodeURIComponent(this.peerId)}.json`,
+            {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ joinedAt: Date.now() }),
+            }
+          );
+          if (!res.ok) throw new Error(`Firebase peer join failed (HTTP ${res.status}).`);
+          this.dispatch({
+            type: 'peer:welcome',
+            shareId: this.shareId,
+            peerId: this.peerId,
+            senderOnline: true,
+          });
+          this.dispatch({ type: 'host:online', shareId: this.shareId });
+          this.failures = 0;
+          return;
+        }
+
+        if (this.role === 'host' && type === 'signal:offer') {
+          const targetPeer = String(msg.peerId || '');
+          if (!targetPeer) return;
+          await fetch(
+            `${sharePath}/peers/${encodeURIComponent(targetPeer)}/offer.json`,
+            {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(msg.sdp),
+            }
+          );
+          this.failures = 0;
+          return;
+        }
+
+        if (this.role === 'peer' && type === 'signal:answer') {
+          if (!this.peerId) return;
+          await fetch(
+            `${sharePath}/peers/${encodeURIComponent(this.peerId)}/answer.json`,
+            {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(msg.sdp),
+            }
+          );
+          this.failures = 0;
+          return;
+        }
+
+        if (type === 'signal:ice') {
+          const targetPeer = this.role === 'host' ? String(msg.peerId || '') : this.peerId;
+          if (!targetPeer) return;
+          const bucket = this.role === 'host' ? 'hostIce' : 'peerIce';
+          await fetch(
+            `${sharePath}/peers/${encodeURIComponent(targetPeer)}/${bucket}.json`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(msg.candidate),
+            }
+          );
+          this.failures = 0;
+          return;
+        }
+
+        if (this.role === 'peer' && type === 'signal:ice-restart' && this.peerId) {
+          await fetch(
+            `${sharePath}/peers/${encodeURIComponent(this.peerId)}/iceRestartAt.json`,
+            {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(Date.now()),
+            }
+          );
+          this.failures = 0;
+        }
+      })
+      .catch((error: unknown) => {
+        this.failures += 1;
+        if (this.failures >= 4) {
+          const message = error instanceof Error ? error.message : 'Firebase signaling failed.';
+          this.onerror?.(new Event('error'));
+          this.dispatch({ type: 'signal:error', message });
+          this.close(1011, message.slice(0, 120));
+        }
+      });
+  }
+
+  close(code = 1000, reason = 'closed'): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = 3;
+    if (this.pollTimer !== null) window.clearTimeout(this.pollTimer);
+    try {
+      const base = firebaseBase();
+      const sharePath = `${base}/vela_shares/${encodeURIComponent(this.shareId)}`;
+      if (this.role === 'peer' && this.peerId) {
+        void fetch(`${sharePath}/peers/${encodeURIComponent(this.peerId)}.json`, {
+          method: 'DELETE',
+          keepalive: true,
+        }).catch(() => {});
+      } else if (this.role === 'host') {
+        void fetch(`${sharePath}.json`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ hostOnline: false }),
+          keepalive: true,
+        }).catch(() => {});
+      }
+    } catch {
+      // ignore cleanup error
+    }
+    this.onclose?.(new CloseEvent('close', { code, reason }));
+  }
+
+  private async poll(): Promise<void> {
+    if (this.closed) return;
+    try {
+      const base = firebaseBase();
+      const sharePath = `${base}/vela_shares/${encodeURIComponent(this.shareId)}`;
+      if (this.role === 'host') {
+        const res = await fetch(`${sharePath}/peers.json`, { cache: 'no-store' });
+        if (res.ok) {
+          const peers = (await res.json()) as Record<string, Record<string, unknown>> | null;
+          if (peers && typeof peers === 'object') {
+            for (const [pid, data] of Object.entries(peers)) {
+              if (!data || typeof data !== 'object') continue;
+              if (!this.seenPeers.has(pid)) {
+                this.seenPeers.add(pid);
+                this.dispatch({ type: 'peer:joined', shareId: this.shareId, peerId: pid });
+              }
+              if (data.answer && typeof data.answer === 'object') {
+                const ansKey = JSON.stringify(data.answer);
+                if (this.seenAnswers.get(pid) !== ansKey) {
+                  this.seenAnswers.set(pid, ansKey);
+                  this.dispatch({
+                    type: 'signal:answer',
+                    shareId: this.shareId,
+                    peerId: pid,
+                    sdp: data.answer,
+                  });
+                }
+              }
+              if (data.peerIce && typeof data.peerIce === 'object') {
+                for (const [iceKey, cand] of Object.entries(data.peerIce as Record<string, unknown>)) {
+                  const fullKey = `${pid}:${iceKey}`;
+                  if (!this.seenPeerIce.has(fullKey) && cand && typeof cand === 'object') {
+                    this.seenPeerIce.add(fullKey);
+                    this.dispatch({
+                      type: 'signal:ice',
+                      shareId: this.shareId,
+                      peerId: pid,
+                      candidate: cand,
+                    });
+                  }
+                }
+              }
+              if (typeof data.iceRestartAt === 'number') {
+                const prev = this.seenIceRestarts.get(pid) ?? 0;
+                if (data.iceRestartAt > prev) {
+                  this.seenIceRestarts.set(pid, data.iceRestartAt);
+                  this.dispatch({ type: 'signal:ice-restart', shareId: this.shareId, peerId: pid });
+                }
+              }
+            }
+          }
+        }
+      } else if (this.peerId) {
+        const res = await fetch(
+          `${sharePath}/peers/${encodeURIComponent(this.peerId)}.json`,
+          { cache: 'no-store' }
+        );
+        if (res.ok) {
+          const data = (await res.json()) as Record<string, unknown> | null;
+          if (data && typeof data === 'object') {
+            if (data.offer && typeof data.offer === 'object') {
+              const offerKey = JSON.stringify(data.offer);
+              if (offerKey !== this.seenOfferSdp) {
+                this.seenOfferSdp = offerKey;
+                this.dispatch({
+                  type: 'signal:offer',
+                  shareId: this.shareId,
+                  peerId: this.peerId,
+                  sdp: data.offer,
+                });
+              }
+            }
+            if (data.hostIce && typeof data.hostIce === 'object') {
+              for (const [iceKey, cand] of Object.entries(data.hostIce as Record<string, unknown>)) {
+                if (!this.seenHostIce.has(iceKey) && cand && typeof cand === 'object') {
+                  this.seenHostIce.add(iceKey);
+                  this.dispatch({
+                    type: 'signal:ice',
+                    shareId: this.shareId,
+                    peerId: this.peerId,
+                    candidate: cand,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+      this.failures = 0;
+    } catch (error) {
+      this.failures += 1;
+      if (this.failures >= 5) {
+        const message = error instanceof Error ? error.message : 'Firebase signaling poll failed.';
+        this.onerror?.(new Event('error'));
+        this.dispatch({ type: 'signal:error', message });
+        this.close(1011, message.slice(0, 120));
+      }
+    } finally {
+      if (!this.closed) this.pollTimer = window.setTimeout(() => void this.poll(), 450);
+    }
+  }
+
+  private dispatch(payload: Record<string, unknown>): void {
+    this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(payload) }));
+  }
+}
+
+class HybridNodeSignalSocket implements SignalSocketLike {
+  readyState = 0;
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent<string>) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+
+  private active: SignalSocketLike | null = null;
+  private ws: WebSocket | null = null;
+  private closed = false;
+  private switchedToPolling = false;
+  private readonly shareId: string;
+  private readonly role: 'host' | 'peer';
+  private readonly hostToken: string;
+
+  constructor(shareId: string, role: 'host' | 'peer', hostToken = '') {
+    this.shareId = shareId;
+    this.role = role;
+    this.hostToken = hostToken;
+    this.connectWs();
+  }
+
+  private connectWs(): void {
+    try {
+      const ws = new WebSocket(wsUrl('/ws/signal'));
+      this.ws = ws;
+      let opened = false;
+      const fallbackTimer = window.setTimeout(() => {
+        if (!opened && !this.closed) {
+          this.fallbackToPolling();
+        }
+      }, 2200);
+
+      ws.onopen = (ev) => {
+        opened = true;
+        window.clearTimeout(fallbackTimer);
+        if (this.closed || this.switchedToPolling) {
+          ws.close();
+          return;
+        }
+        this.readyState = 1;
+        this.active = ws;
+        this.onopen?.(ev);
+      };
+
+      ws.onmessage = (ev) => {
+        if (!this.closed && !this.switchedToPolling) {
+          this.onmessage?.(ev as MessageEvent<string>);
+        }
+      };
+
+      ws.onerror = () => {
+        window.clearTimeout(fallbackTimer);
+        if (!opened && !this.closed) {
+          this.fallbackToPolling();
+        } else if (!this.switchedToPolling) {
+          this.onerror?.(new Event('error'));
+        }
+      };
+
+      ws.onclose = (ev) => {
+        window.clearTimeout(fallbackTimer);
+        if (!opened && !this.closed) {
+          this.fallbackToPolling();
+          return;
+        }
+        if (!this.switchedToPolling && !this.closed) {
+          this.readyState = 3;
+          this.onclose?.(ev);
+        }
+      };
+    } catch {
+      this.fallbackToPolling();
+    }
+  }
+
+  private fallbackToPolling(): void {
+    if (this.switchedToPolling || this.closed) return;
+    this.switchedToPolling = true;
+    try {
+      this.ws?.close();
+    } catch {
+      // ignore
+    }
+    this.ws = null;
+    const poller = new PollingSignalSocket(this.shareId, this.role, this.hostToken);
+    this.active = poller;
+    poller.onopen = (ev) => {
+      if (this.closed) return;
+      this.readyState = 1;
+      this.onopen?.(ev);
+    };
+    poller.onmessage = (ev) => this.onmessage?.(ev);
+    poller.onerror = (ev) => this.onerror?.(ev);
+    poller.onclose = (ev) => {
+      this.readyState = 3;
+      this.onclose?.(ev);
+    };
+  }
+
+  send(raw: string): void {
+    if (this.closed || this.readyState !== 1 || !this.active) return;
+    this.active.send(raw);
+  }
+
+  close(code = 1000, reason = 'closed'): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = 3;
+    try {
+      this.active?.close(code, reason);
+    } catch {
+      // ignore
+    }
+    this.active = null;
+  }
+}
+
+export async function createMqttShareRoom(
+  payload: FirebaseShareCreatePayload
+): Promise<{ shareId: string; deleteToken: string; expiresAt: number | null }> {
+  const shareId = randomShareId(6);
+  const deleteToken = randomHexToken(24);
+  const now = Date.now();
+  const expiresAt =
+    typeof payload.expiresInMinutes === 'number' && payload.expiresInMinutes > 0
+      ? now + payload.expiresInMinutes * 60_000
+      : now + FIREBASE_ROOM_TTL_MS;
+
+  const meta: GlobalSharePublicMeta = {
+    shareId,
+    shareType: payload.shareType,
+    name: payload.name,
+    size: payload.size,
+    fileCount: payload.fileCount,
+    mimeType: payload.mimeType,
+    chunkSizeBytes: payload.chunkSizeBytes,
+    totalChunks: payload.totalChunks,
+    sha256: payload.sha256,
+    cipher: 'AES-256-GCM + PBKDF2-600k + WebRTC DTLS',
+    transport: 'webrtc-p2p',
+    senderOnline: true,
+    activePeers: 0,
+    passphraseProtected: payload.passphraseProtected,
+    passwordOnly: true,
+    pbkdf2Iterations: payload.pbkdf2Iterations ?? 600_000,
+    pbkdf2SaltBase64: payload.pbkdf2SaltBase64 ?? null,
+    wrappedKeyBase64: payload.wrappedKeyBase64 ?? null,
+    wrapIvBase64: payload.wrapIvBase64 ?? null,
+    encryptedManifestBase64: payload.encryptedManifestBase64 ?? null,
+    manifestIvBase64: payload.manifestIvBase64 ?? null,
+    maxDownloads: payload.maxDownloads,
+    downloadCount: 0,
+    createdAt: now,
+    expiresAt,
+  };
+
+  const handle = await publishMqttShareMeta(meta);
+  handle.close();
+  return { shareId, deleteToken, expiresAt };
+}
+
+class MqttSignalSocket implements SignalSocketLike {
+  readyState = 0;
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent<string>) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+
+  private readonly shareId: string;
+  private readonly role: 'host' | 'peer';
+  private readonly aesKey?: CryptoKey;
+  private peerId = '';
+  private closed = false;
+  private conn: MqttConnection | null = null;
+  private sendChain: Promise<void> = Promise.resolve();
+
+  constructor(shareId: string, role: 'host' | 'peer', aesKey?: CryptoKey) {
+    this.shareId = shareId;
+    this.role = role;
+    this.aesKey = aesKey;
+    const topic = mqttSignalTopic(shareId);
+
+    this.conn = connectMqttBroker({
+      onReady: (c) => {
+        if (this.closed) {
+          c.close();
+          return;
+        }
+        c.subscribe(topic);
+        this.readyState = 1;
+        this.onopen?.(new Event('open'));
+      },
+      onMessage: (msgTopic, rawPayload) => {
+        if (this.closed || msgTopic !== topic) return;
+        void decryptMqttPayload(this.aesKey, rawPayload).then((msg) => {
+          if (this.closed || !msg) return;
+          if (msg.fromRole === this.role) return;
+          if (this.role === 'peer' && msg.peerId && msg.peerId !== this.peerId) return;
+          this.dispatch(msg);
+        });
+      },
+      onError: (err) => {
+        if (this.closed) return;
+        this.onerror?.(new Event('error'));
+        this.dispatch({ type: 'signal:error', message: err.message });
+      },
+      onClose: () => {
+        if (!this.closed) {
+          this.closed = true;
+          this.readyState = 3;
+          this.onclose?.(new CloseEvent('close', { code: 1000, reason: 'mqtt-closed' }));
+        }
+      },
+    });
+  }
+
+  send(raw: string): void {
+    if (this.closed || this.readyState !== 1 || !this.conn) return;
+    this.sendChain = this.sendChain.then(async () => {
+      if (this.closed || !this.conn) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const type = String(msg.type || '');
+      if (this.role === 'host' && type === 'host:register') {
+        this.dispatch({ type: 'host:registered', shareId: this.shareId });
+        return;
+      }
+      if (this.role === 'peer' && type === 'peer:join') {
+        this.peerId = crypto.randomUUID();
+        this.dispatch({
+          type: 'peer:welcome',
+          shareId: this.shareId,
+          peerId: this.peerId,
+          senderOnline: true,
+        });
+        const encryptedJoin = await encryptMqttPayload(this.aesKey, {
+          type: 'peer:joined',
+          shareId: this.shareId,
+          peerId: this.peerId,
+          fromRole: this.role,
+        });
+        this.conn.publish(mqttSignalTopic(this.shareId), encryptedJoin, false);
+        return;
+      }
+      const outbound = {
+        ...msg,
+        fromRole: this.role,
+        peerId: msg.peerId || this.peerId,
+      };
+      const encrypted = await encryptMqttPayload(this.aesKey, outbound);
+      this.conn.publish(mqttSignalTopic(this.shareId), encrypted, false);
+    });
+  }
+
+  close(code = 1000, reason = 'closed'): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = 3;
+    try {
+      this.conn?.close();
+    } catch {
+      // ignore
+    }
+    this.conn = null;
+    this.onclose?.(new CloseEvent('close', { code, reason }));
+  }
+
+  private dispatch(payload: Record<string, unknown>): void {
+    this.onmessage?.(new MessageEvent('message', { data: JSON.stringify(payload) }));
+  }
+}
+
+function createSignalSocket(
+  shareId: string,
+  role: 'host' | 'peer',
+  hostToken = '',
+  aesKey?: CryptoKey
+): SignalSocketLike {
+  const mode = getActiveSignalingMode();
+  if (mode === 'firebase') {
+    return new FirebaseRtdbSignalSocket(shareId, role);
+  }
+  if (mode === 'mqtt') {
+    return new MqttSignalSocket(shareId, role, aesKey);
+  }
+  return new HybridNodeSignalSocket(shareId, role, hostToken);
+}
+
 async function encryptP2PFrame(
   aesKey: CryptoKey,
   chunkIndex: number,
@@ -228,6 +1006,7 @@ async function decryptP2PFrame(
 }
 
 function waitForBufferDrain(channel: RTCDataChannel, nextFrameBytes = 0): Promise<void> {
+  channel.bufferedAmountLowThreshold = BUFFER_LOW_THRESHOLD;
   if (channel.readyState !== 'open') {
     return Promise.reject(new Error('Peer data channel closed during transfer.'));
   }
@@ -235,6 +1014,7 @@ function waitForBufferDrain(channel: RTCDataChannel, nextFrameBytes = 0): Promis
     return Promise.resolve();
   }
   return new Promise((resolve, reject) => {
+    let safetyTimer: number | null = null;
     const onLow = () => {
       cleanup();
       resolve();
@@ -244,6 +1024,10 @@ function waitForBufferDrain(channel: RTCDataChannel, nextFrameBytes = 0): Promis
       reject(new Error('Peer connection closed while streaming.'));
     };
     const cleanup = () => {
+      if (safetyTimer !== null) {
+        window.clearInterval(safetyTimer);
+        safetyTimer = null;
+      }
       channel.removeEventListener('bufferedamountlow', onLow);
       channel.removeEventListener('close', onClose);
       channel.removeEventListener('error', onClose);
@@ -251,6 +1035,18 @@ function waitForBufferDrain(channel: RTCDataChannel, nextFrameBytes = 0): Promis
     channel.addEventListener('bufferedamountlow', onLow);
     channel.addEventListener('close', onClose);
     channel.addEventListener('error', onClose);
+    if (channel.bufferedAmount <= BUFFER_LOW_THRESHOLD) {
+      cleanup();
+      resolve();
+      return;
+    }
+    safetyTimer = window.setInterval(() => {
+      if (channel.readyState !== 'open') {
+        onClose();
+      } else if (channel.bufferedAmount <= BUFFER_LOW_THRESHOLD) {
+        onLow();
+      }
+    }, 100);
   });
 }
 
@@ -339,7 +1135,7 @@ export class P2PShareHost {
   private readonly aesKey: CryptoKey;
   private readonly callbacks: P2PHostCallbacks;
 
-  private ws: PollingSignalSocket | null = null;
+  private ws: SignalSocketLike | null = null;
   private peers = new Map<string, HostPeerSlot>();
   private destroyed = false;
   private reconnectAttempts = 0;
@@ -384,8 +1180,31 @@ export class P2PShareHost {
       this.singleFileEntry = null;
     }
 
+    this.onVisibilityChange = () => {
+      if (this.destroyed || typeof document === 'undefined' || document.visibilityState !== 'visible') {
+        return;
+      }
+      for (const slot of this.peers.values()) {
+        if (
+          slot.remoteDescSet &&
+          !slot.cancelled &&
+          (slot.pc.iceConnectionState === 'disconnected' ||
+            slot.pc.iceConnectionState === 'failed' ||
+            slot.pc.iceConnectionState === 'checking')
+        ) {
+          slot.iceRestartAttempted = false;
+          void this.restartPeerIce(slot);
+        }
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
+
     this.connectSignaling();
   }
+
+  private readonly onVisibilityChange: () => void;
 
   private emitStatus(): void {
     if (this.destroyed) return;
@@ -406,7 +1225,7 @@ export class P2PShareHost {
 
   private connectSignaling(): void {
     if (this.destroyed) return;
-    if (isCapacitorNative() && !hasConfiguredServerUrl()) {
+    if (!hasConfiguredSignaling()) {
       this.seedingState = 'offline';
       this.emitStatus();
       return;
@@ -415,7 +1234,7 @@ export class P2PShareHost {
     this.seedingState = 'connecting';
     this.emitStatus();
 
-    const ws = new PollingSignalSocket(this.shareId, 'host', this.hostToken);
+    const ws = createSignalSocket(this.shareId, 'host', this.hostToken, this.aesKey);
     this.ws = ws;
 
     ws.onopen = () => {
@@ -596,19 +1415,34 @@ export class P2PShareHost {
         if (parsed.type === 'ack-complete') {
           if (!slot.awaitingCompletionAck || slot.completedAck) return;
           slot.completedAck = true;
-          void fetch(apiUrl(`/api/shares/${encodeURIComponent(this.shareId)}/complete`), {
-            method: 'POST',
-            headers: { 'X-Delete-Token': this.hostToken },
-            cache: 'no-store',
-          })
-            .then((response) => {
-              if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
-              }
+          if (getActiveSignalingMode() === 'firebase') {
+            void recordFirebaseShareDownload(this.shareId)
+              .then(({ downloadCount, burned }) => {
+                this.callbacks.onDownloadRecorded?.(downloadCount, burned);
+              })
+              .catch(() => {});
+          } else if (getActiveSignalingMode() !== 'mqtt') {
+            void fetch(apiUrl(`/api/shares/${encodeURIComponent(this.shareId)}/complete`), {
+              method: 'POST',
+              headers: { 'X-Delete-Token': this.hostToken },
+              cache: 'no-store',
             })
-            .catch((error: unknown) => {
-              console.error(`Could not record completed share ${this.shareId}:`, error);
-            });
+              .then(async (response) => {
+                if (!response.ok) {
+                  throw new Error(`HTTP ${response.status}`);
+                }
+                const data = (await response.json().catch(() => null)) as {
+                  downloadCount?: number;
+                  burned?: boolean;
+                } | null;
+                if (data && typeof data.downloadCount === 'number') {
+                  this.callbacks.onDownloadRecorded?.(data.downloadCount, Boolean(data.burned));
+                }
+              })
+              .catch((error: unknown) => {
+                console.error(`Could not record completed share ${this.shareId}:`, error);
+              });
+          }
           this.cleanupPeer(peerId);
           return;
         }
@@ -829,6 +1663,9 @@ export class P2PShareHost {
   public destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -899,7 +1736,7 @@ export function downloadFileViaP2P(params: {
     } = params;
 
     let settled = false;
-    let ws: PollingSignalSocket | null = null;
+    let ws: SignalSocketLike | null = null;
     let pc: RTCPeerConnection | null = null;
     let dc: RTCDataChannel | null = null;
     let peerId: string | null = null;
@@ -908,7 +1745,33 @@ export function downloadFileViaP2P(params: {
     const pendingIce: RTCIceCandidateInit[] = [];
     let connectTimeout: number | null = null;
 
+    const onVisibilityChange = () => {
+      if (
+        settled ||
+        typeof document === 'undefined' ||
+        document.visibilityState !== 'visible' ||
+        !pc ||
+        !remoteDescSet ||
+        !peerId
+      ) {
+        return;
+      }
+      if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+        iceRestartRequested = true;
+        callbacks.onIceState?.('Resuming after background switch · Restarting ICE…');
+        try {
+          pc.restartIce();
+        } catch {
+          // ignore
+        }
+        sendSignal({ type: 'signal:ice-restart', shareId, peerId });
+      }
+    };
+
     const cleanup = () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
       if (connectTimeout !== null) {
         window.clearTimeout(connectTimeout);
         connectTimeout = null;
@@ -969,11 +1832,10 @@ export function downloadFileViaP2P(params: {
     }
 
     callbacks.onStage('Connecting to WebRTC signaling broker…');
-    ws = new PollingSignalSocket(shareId, 'peer');
-
-    connectTimeout = window.setTimeout(() => {
-      fail('Direct peer-to-peer connection timed out. Ensure the sender tab is open and online.');
-    }, 25_000);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    ws = createSignalSocket(shareId, 'peer', '', aesKey);
 
     const sendSignal = (payload: Record<string, unknown>) => {
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -1270,7 +2132,13 @@ export function downloadFileViaP2P(params: {
             peerId,
             sdp: peerConn.localDescription?.toJSON() ?? answer,
           });
-          callbacks.onStage('Exchanging ICE candidates for direct device-to-device stream…');
+          if (connectTimeout !== null) {
+            window.clearTimeout(connectTimeout);
+          }
+          connectTimeout = window.setTimeout(() => {
+            fail('Direct peer-to-peer ICE negotiation timed out. Try enabling TURN Relay in Settings.');
+          }, 25_000);
+          callbacks.onStage('Answer delivered · Exchanging ICE candidates for direct stream…');
         } catch {
           fail('Failed to negotiate WebRTC session description with sender.');
         }
@@ -1328,7 +2196,7 @@ export function downloadFolderSelectionViaP2P(params: {
 
     const totalBatchBytes = selectedEntries.reduce((sum, e) => sum + e.size, 0);
     let settled = false;
-    let ws: PollingSignalSocket | null = null;
+    let ws: SignalSocketLike | null = null;
     let pc: RTCPeerConnection | null = null;
     let dc: RTCDataChannel | null = null;
     let peerId: string | null = null;
@@ -1337,7 +2205,33 @@ export function downloadFolderSelectionViaP2P(params: {
     const pendingIce: RTCIceCandidateInit[] = [];
     let connectTimeout: number | null = null;
 
+    const onVisibilityChange = () => {
+      if (
+        settled ||
+        typeof document === 'undefined' ||
+        document.visibilityState !== 'visible' ||
+        !pc ||
+        !remoteDescSet ||
+        !peerId
+      ) {
+        return;
+      }
+      if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+        iceRestartRequested = true;
+        callbacks.onIceState?.('Resuming after background switch · Restarting ICE…');
+        try {
+          pc.restartIce();
+        } catch {
+          // ignore
+        }
+        sendSignal({ type: 'signal:ice-restart', shareId, peerId });
+      }
+    };
+
     const cleanup = () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
       if (connectTimeout !== null) {
         window.clearTimeout(connectTimeout);
         connectTimeout = null;
@@ -1399,11 +2293,10 @@ export function downloadFolderSelectionViaP2P(params: {
     }
 
     callbacks.onStage('Connecting to WebRTC signaling broker…');
-    ws = new PollingSignalSocket(shareId, 'peer');
-
-    connectTimeout = window.setTimeout(() => {
-      fail('Direct peer-to-peer connection timed out. Ensure the sender tab is open and online.');
-    }, 25_000);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    ws = createSignalSocket(shareId, 'peer', '', aesKey);
 
     const sendSignal = (payload: Record<string, unknown>) => {
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -1732,7 +2625,13 @@ export function downloadFolderSelectionViaP2P(params: {
             peerId,
             sdp: peerConn.localDescription?.toJSON() ?? answer,
           });
-          callbacks.onStage('Exchanging ICE candidates for direct folder stream…');
+          if (connectTimeout !== null) {
+            window.clearTimeout(connectTimeout);
+          }
+          connectTimeout = window.setTimeout(() => {
+            fail('Direct peer-to-peer ICE negotiation timed out. Try enabling TURN Relay in Settings.');
+          }, 25_000);
+          callbacks.onStage('Answer delivered · Exchanging ICE candidates for folder stream…');
         } catch {
           fail('Failed to negotiate WebRTC connection with sender.');
         }

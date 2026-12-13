@@ -45,6 +45,7 @@ import {
   scanBluetoothNearbyPeer,
   startNfcPeerListener,
   writeNfcPairingPayload,
+  probeLanSubnetForVelaPeers,
 } from './lib/proximityRadio';
 import {
   STANDARD_PBKDF2_ITERATIONS,
@@ -74,17 +75,23 @@ import {
   type RadarStatus,
 } from './lib/velaDrop';
 import { saveDownloadedBlob } from './lib/saveFile';
+import { triggerHapticFeedback } from './lib/haptics';
 import {
   SERVER_OFFLINE_MESSAGE,
   apiUrl,
+  getActiveSignalingMode,
+  getSavedFirebaseSignalUrl,
   getSavedPublicReceiverUrl,
   getSavedServerUrl,
   hasConfiguredServerUrl,
+  hasConfiguredSignaling,
   isCapacitorNative,
+  normalizeFirebaseRtdbUrl,
   normalizeReceiverUrl,
   normalizeServerUrl,
   parseIncomingShareInput,
   parseJsonResponseSafe,
+  saveFirebaseSignalUrl,
   savePublicReceiverUrl,
   saveServerUrl,
   shareBaseUrl,
@@ -322,6 +329,7 @@ export default function App() {
   const [nsdPeers, setNsdPeers] = useState<NsdPeer[]>([]);
   const [proximityDevices, setProximityDevices] = useState<DiscoveredDevice[]>([]);
   const nsdDiscoveryActiveRef = useRef(false);
+  const lastLanProbeAtRef = useRef<number>(0);
   const [networkInterfaces, setNetworkInterfaces] = useState<NetworkInterfaceSummary[]>([]);
   const [autoScanEnabled, setAutoScanEnabled] = useState(true);
   const [isScanningNetwork, setIsScanningNetwork] = useState(false);
@@ -431,6 +439,7 @@ export default function App() {
   activeDownloadRef.current = activeDownload;
 
   const [serverBaseUrl, setServerBaseUrl] = useState<string>(getSavedServerUrl);
+  const [firebaseSignalUrl, setFirebaseSignalUrl] = useState<string>(getSavedFirebaseSignalUrl);
   const [publicReceiverUrl, setPublicReceiverUrl] = useState<string>(getSavedPublicReceiverUrl);
   const effectiveShareBaseUrl = useMemo(
     () => shareBaseUrl(),
@@ -2723,7 +2732,8 @@ export default function App() {
 
   const scanNetwork = useCallback(
     async (manual = false) => {
-      const hasRelay = Boolean(getSavedServerUrl());
+      const hasRelay = hasConfiguredServerUrl();
+      let detectedLocalIp = nativeWifiLink?.localIp || '';
       if (isVelaNativeAvailable()) {
         if (manual) {
           setIsScanningNetwork(true);
@@ -2735,6 +2745,7 @@ export default function App() {
             setWifiStandardId(linkCheck.standardId);
             const ip = linkCheck.info.localIp;
             if (ip) {
+              detectedLocalIp = ip;
               const octets = ip.split('.');
               const subnet = octets.length === 4 ? `${octets[0]}.${octets[1]}.${octets[2]}.0/24` : `${ip}/24`;
               setNetworkInterfaces([
@@ -2782,9 +2793,28 @@ export default function App() {
             setIsScanningNetwork(false);
           }
         }
-        if (!hasRelay) {
-          return;
-        }
+      }
+
+      const now = Date.now();
+      if (manual || now - lastLanProbeAtRef.current >= 30_000) {
+        lastLanProbeAtRef.current = now;
+        const localIps = detectedLocalIp ? [detectedLocalIp] : [];
+        void probeLanSubnetForVelaPeers({ localIps }).then((lanPeers) => {
+          if (lanPeers.length === 0) return;
+          setDiscoveredDevices((prev) => {
+            const merged = new Map<string, DiscoveredDevice>();
+            for (const d of prev) merged.set(d.id, d);
+            for (const d of lanPeers) {
+              if (d.id !== selfDeviceIdRef.current) merged.set(d.id, d);
+            }
+            return [...merged.values()];
+          });
+          setLastScannedAt(Date.now());
+        });
+      }
+
+      if (isCapacitorNative() && !hasRelay) {
+        return;
       }
 
       setIsScanningNetwork(true);
@@ -2811,7 +2841,7 @@ export default function App() {
         setIsScanningNetwork(false);
       }
     },
-    [announcePresence, deviceName, showToast]
+    [announcePresence, deviceName, nativeWifiLink?.localIp, showToast]
   );
 
   // Initial scan + 4-second automatic background discovery loop
@@ -2877,8 +2907,9 @@ export default function App() {
     setIsScanningBluetooth(true);
 
     if (isVelaNativeAvailable()) {
-      setProximityStatusMessage('Requesting Bluetooth permissions & scanning for nearby Vela BLE peers…');
+      setProximityStatusMessage('Enabling Bluetooth & scanning for nearby Vela BLE peers…');
       try {
+        await VelaNative.requestEnableBluetooth().catch(() => null);
         await VelaNative.requestVelaPermissions({ scope: 'all' }).catch(() => null);
         const { peers } = await VelaNative.scanBlePeers({ durationMs: 4500 });
         setBleScannedPeers(peers);
@@ -3218,10 +3249,13 @@ export default function App() {
           };
           setSession(updatedSession);
           await syncSharedKeyFromPeers(updatedSession);
+          triggerHapticFeedback('connect');
           showToast(
             `Connected to ${device.deviceName} (${device.medium === 'ethernet' ? 'Ethernet' : 'Wi-Fi'})`
           );
         } else if (device.sessionCode) {
+          triggerHapticFeedback('connect');
+          await joinSession(device.sessionCode);
           await joinSession(device.sessionCode);
         } else if (
           device.medium === 'bluetooth' &&
@@ -3415,17 +3449,64 @@ export default function App() {
           };
         }
 
-        const shouldAttemptSignaling = !isCapacitorNative() || hasConfiguredServerUrl();
-        if (!shouldAttemptSignaling) {
-          throw new Error('Configure a Signaling Relay URL in Settings before creating a share.');
-        }
+        const signalingMode = getActiveSignalingMode();
         let signalingShare: {
           shareId: string;
           deleteToken: string;
           expiresAt: number | null;
         } | null = null;
 
-        if (shouldAttemptSignaling) {
+        if (signalingMode === 'mqtt') {
+          setShareUploadStage('Registering zero-config MQTT WebRTC signaling room (0 bytes uploaded)…');
+          try {
+            signalingShare = await p2pShare.createMqttShareRoom({
+              shareType: options.shareType,
+              name: shareName,
+              mimeType,
+              size: totalSize,
+              fileCount,
+              chunkSizeBytes: P2P_CHUNK_SIZE_BYTES,
+              totalChunks,
+              sha256,
+              expiresInMinutes,
+              maxDownloads,
+              ...passphrasePayload,
+              passwordOnly: true,
+              ...encryptedManifestPayload,
+            });
+          } catch (err) {
+            throw new Error(
+              err instanceof Error
+                ? `MQTT signaling broker could not create the share: ${err.message}`
+                : 'MQTT signaling broker could not create the share.'
+            );
+          }
+        } else if (signalingMode === 'firebase') {
+          setShareUploadStage('Registering Firebase RTDB WebRTC signaling room (0 bytes uploaded)…');
+          try {
+            signalingShare = await p2pShare.createFirebaseShareRoom({
+              shareType: options.shareType,
+              name: shareName,
+              mimeType,
+              size: totalSize,
+              fileCount,
+              chunkSizeBytes: P2P_CHUNK_SIZE_BYTES,
+              totalChunks,
+              sha256,
+              expiresInMinutes,
+              maxDownloads,
+              ...passphrasePayload,
+              passwordOnly: true,
+              ...encryptedManifestPayload,
+            });
+          } catch (err) {
+            throw new Error(
+              err instanceof Error
+                ? `Firebase signaling relay could not create the share: ${err.message}`
+                : 'Firebase signaling relay could not create the share.'
+            );
+          }
+        } else {
           setShareUploadStage('Registering WebRTC signaling room (0 bytes uploaded)…');
           try {
             const createRes = await fetch(apiUrl('/api/signal/create'), {
@@ -3605,17 +3686,30 @@ export default function App() {
         host.destroy();
         p2pHostsRef.current.delete(share.shareId);
       }
-      if (
-        share.transport !== 'webrtc-serverless' &&
-        (!isCapacitorNative() || hasConfiguredServerUrl())
-      ) {
-        try {
-          await fetch(apiUrl(`/api/shares/${encodeURIComponent(share.shareId)}`), {
-            method: 'DELETE',
-            headers: { 'X-Delete-Token': share.deleteToken },
-          });
-        } catch {
-          // remove locally regardless
+      if (share.transport !== 'webrtc-serverless') {
+        if (getActiveSignalingMode() === 'mqtt') {
+          try {
+            const p2pShare = await import('./lib/p2pShare');
+            p2pShare.clearMqttShareMeta(share.shareId);
+          } catch {
+            // remove locally regardless
+          }
+        } else if (getActiveSignalingMode() === 'firebase') {
+          try {
+            const p2pShare = await import('./lib/p2pShare');
+            await p2pShare.deleteFirebaseShareRoom(share.shareId);
+          } catch {
+            // remove locally regardless
+          }
+        } else if (!isCapacitorNative() || hasConfiguredServerUrl()) {
+          try {
+            await fetch(apiUrl(`/api/shares/${encodeURIComponent(share.shareId)}`), {
+              method: 'DELETE',
+              headers: { 'X-Delete-Token': share.deleteToken },
+            });
+          } catch {
+            // remove locally regardless
+          }
         }
       }
       setGlobalShares((prev) => prev.filter((s) => s.shareId !== share.shareId));
@@ -4380,6 +4474,13 @@ export default function App() {
       return;
     }
     setIsBeamingNfcDrop(true);
+    if (isVelaNativeAvailable()) {
+      try {
+        await VelaNative.startNfcBeam();
+      } catch {
+        // Fall back to Web NFC / network beam
+      }
+    }
     try {
       const { P2PShareHost } = await import('./lib/p2pShare');
       const isSingle = dropSelectedFiles.length === 1;
@@ -4542,6 +4643,28 @@ export default function App() {
     savePublicReceiverUrl('');
     setPublicReceiverUrl('');
     showToast('Reset Public Web Receiver URL to hosted default');
+  }, [showToast]);
+
+  const handleSaveFirebaseSignalUrl = useCallback(
+    (rawUrl: string) => {
+      const normalized = normalizeFirebaseRtdbUrl(rawUrl);
+      if (!normalized) {
+        showToast(
+          'Enter a valid Firebase Realtime Database URL (e.g. https://your-project-default-rtdb.firebaseio.com)'
+        );
+        return;
+      }
+      saveFirebaseSignalUrl(normalized);
+      setFirebaseSignalUrl(normalized);
+      showToast(`Saved Firebase RTDB signaling fallback: ${normalized}`);
+    },
+    [showToast]
+  );
+
+  const handleResetFirebaseSignalUrl = useCallback(() => {
+    saveFirebaseSignalUrl('');
+    setFirebaseSignalUrl('');
+    showToast('Cleared Firebase RTDB signaling URL');
   }, [showToast]);
 
   const handleOpenShareLinkOrCode = useCallback(
@@ -5011,7 +5134,17 @@ export default function App() {
           <WifiGateBanner
             profile={wifiProfile}
             profileEstimated={!isNativePluginReady}
-            onSwitchToCompliant={() => setWifiStandardId('802.11ax')}
+            onSwitchToCompliant={async () => {
+              if (isVelaNativeAvailable()) {
+                try {
+                  await VelaNative.openWifiSelector();
+                } catch {
+                  setWifiStandardId('802.11ax');
+                }
+              } else {
+                setWifiStandardId('802.11ax');
+              }
+            }}
             onOpenRadioSettings={() => setActiveNav('security')}
           />
 
@@ -5097,6 +5230,7 @@ export default function App() {
               >
                 <TransferDashboard
                   queue={queue}
+                  samples={speedSamples}
                   activeUpload={activeItem}
                   activeDownload={activeDownload}
                   currentUploadMBps={currentUploadMBps}
@@ -5108,7 +5242,12 @@ export default function App() {
                   speedUnit={speedUnit}
                   hasDownloadableFiles={hasDownloadableFiles}
                   hasTransferDestination={hasTransferDestinationRef.current}
+                  allPaused={allPaused}
                   onStartQueuedTransfers={handleStartQueuedTransfers}
+                  onTogglePauseAll={handleTogglePauseAll}
+                  onCancelActiveTransfer={() => {
+                    if (activeItem) handleRemoveItem(activeItem.id);
+                  }}
                   onToggleTurboFusion={handleToggleTurboFusion}
                   onChangeProximityMode={handleChangeProximityMode}
                   onRunDuplexDemo={handleRunDuplexDemo}
@@ -5296,6 +5435,12 @@ export default function App() {
               onWriteNfcTag={() => void handleWriteNfcTag()}
               onScanBluetooth={() => void handleScanBluetooth()}
               onToggleBleAdvertise={() => void handleToggleBleAdvertise()}
+              onDropFilesOnNearby={(dropped) => {
+                if (!wifiProfile.compliant || dropped.length === 0) return;
+                enqueueFiles(dropped);
+                setActiveNav('transfer');
+                showToast(`Queued ${dropped.length} file${dropped.length === 1 ? '' : 's'} from Nearby radar`);
+              }}
             />
           )}
 
@@ -5396,7 +5541,7 @@ export default function App() {
                   radarConnected={dropRadarConnected}
                   radarStatus={dropRadarStatus}
                   isNativeApp={isNativeApp}
-                  hasServerConfigured={hasConfiguredServerUrl()}
+                  hasServerConfigured={hasConfiguredSignaling()}
                   effectiveShareBaseUrl={effectiveShareBaseUrl}
                   wifiCompliant={wifiProfile.compliant}
                   speedUnit={speedUnit}
@@ -5566,6 +5711,7 @@ export default function App() {
               onDownloadAppZip={() => void handleDownloadAppZip()}
               onCopyAppZipLink={() => void handleCopyAppZipLink()}
               serverBaseUrl={serverBaseUrl}
+              firebaseSignalUrl={firebaseSignalUrl}
               publicReceiverUrl={publicReceiverUrl}
               effectiveShareBaseUrl={effectiveShareBaseUrl}
               isNativeApp={isNativeApp}
@@ -5573,6 +5719,8 @@ export default function App() {
               serverReachable={serverReachable}
               onSaveServerUrl={handleSaveServerUrl}
               onResetServerUrl={handleResetServerUrl}
+              onSaveFirebaseSignalUrl={handleSaveFirebaseSignalUrl}
+              onResetFirebaseSignalUrl={handleResetFirebaseSignalUrl}
               onSavePublicReceiverUrl={handleSavePublicReceiverUrl}
               onResetPublicReceiverUrl={handleResetPublicReceiverUrl}
               directSftpConfig={directSftpConfig}

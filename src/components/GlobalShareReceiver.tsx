@@ -37,6 +37,8 @@ import {
   decodeServerlessSharePayload,
   downloadFileViaP2P,
   downloadFolderSelectionViaP2P,
+  fetchFirebaseShareMeta,
+  fetchMqttShareMeta,
   serverlessPayloadToPublicMeta,
   startServerlessReceiverSession,
   tryOpenDiskSaveStream,
@@ -51,8 +53,8 @@ import { saveDownloadedBlob } from '../lib/saveFile';
 import {
   SERVER_OFFLINE_MESSAGE,
   apiUrl,
-  hasConfiguredServerUrl,
-  isCapacitorNative,
+  getActiveSignalingMode,
+  hasConfiguredSignaling,
   parseJsonResponseSafe,
 } from '../lib/serverConfig';
 import type { FolderManifestEntry, GlobalSharePublicMeta, SpeedUnit } from '../types/transfer';
@@ -69,8 +71,8 @@ interface GlobalShareReceiverProps {
   onExitShareView: () => void;
 }
 
-function triggerBrowserSave(blob: Blob, fileName: string): void {
-  void saveDownloadedBlob(blob, fileName);
+async function triggerBrowserSave(blob: Blob, fileName: string): Promise<string | null> {
+  return saveDownloadedBlob(blob, fileName);
 }
 
 export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
@@ -115,8 +117,16 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [decryptError, setDecryptError] = useState<string | null>(null);
   const [verifiedComplete, setVerifiedComplete] = useState(false);
+  const [receiverToast, setReceiverToast] = useState<string | null>(null);
   const [serverlessAnswerToken, setServerlessAnswerToken] = useState<string | null>(null);
   const [copiedAnswer, setCopiedAnswer] = useState(false);
+
+  const showReceiverToast = useCallback((msg: string) => {
+    setReceiverToast(msg);
+    window.setTimeout(() => {
+      setReceiverToast((curr) => (curr === msg ? null : curr));
+    }, 4000);
+  }, []);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -168,7 +178,7 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
         setLoading(false);
         return;
       }
-      if (isCapacitorNative() && !hasConfiguredServerUrl()) {
+      if (!hasConfiguredSignaling()) {
         setMeta(null);
         setFetchError(SERVER_OFFLINE_MESSAGE);
         setLoading(false);
@@ -179,23 +189,34 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
         setFetchError(null);
       }
       try {
-        const res = await fetch(apiUrl(`/api/shares/${encodeURIComponent(shareId)}`), {
-          cache: 'no-store',
-        });
-        const parsed = await parseJsonResponseSafe<GlobalSharePublicMeta>(res, SERVER_OFFLINE_MESSAGE);
-        if (!parsed.ok || !parsed.data) {
-          setFetchError(
-            parsed.errorMessage ||
-              'This direct P2P share link has expired, been revoked, or reached its download limit.'
-          );
-          setMeta(null);
-        } else {
-          setMeta(parsed.data);
+        const mode = getActiveSignalingMode();
+        if (mode === 'mqtt') {
+          const mqttMeta = await fetchMqttShareMeta(shareId);
+          setMeta(mqttMeta);
           setFetchError(null);
+        } else if (mode === 'firebase') {
+          const fbMeta = await fetchFirebaseShareMeta(shareId);
+          setMeta(fbMeta);
+          setFetchError(null);
+        } else {
+          const res = await fetch(apiUrl(`/api/shares/${encodeURIComponent(shareId)}`), {
+            cache: 'no-store',
+          });
+          const parsed = await parseJsonResponseSafe<GlobalSharePublicMeta>(res, SERVER_OFFLINE_MESSAGE);
+          if (!parsed.ok || !parsed.data) {
+            setFetchError(
+              parsed.errorMessage ||
+                'This direct P2P share link has expired, been revoked, or reached its download limit.'
+            );
+            setMeta(null);
+          } else {
+            setMeta(parsed.data);
+            setFetchError(null);
+          }
         }
-      } catch {
+      } catch (err) {
         if (!silent) {
-          setFetchError(SERVER_OFFLINE_MESSAGE);
+          setFetchError(err instanceof Error ? err.message : SERVER_OFFLINE_MESSAGE);
         }
       } finally {
         if (!silent) setLoading(false);
@@ -397,6 +418,8 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
     setEtaSeconds(null);
     setVerifiedComplete(false);
     setIceStatus('Initializing WebRTC…');
+    setStatusMessage('Preparing direct P2P download…');
+    showReceiverToast('Connecting to sender via WebRTC…');
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -496,8 +519,10 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
 
       }
 
+      let savedNativePath: string | null = null;
       if (!result.savedToDisk && result.blob) {
-        triggerBrowserSave(result.blob, meta.name);
+        setStatusMessage('Saving decrypted file to device storage…');
+        savedNativePath = await triggerBrowserSave(result.blob, meta.name);
       }
 
       setProgress(100);
@@ -505,15 +530,19 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
       setEtaSeconds(0);
       setVerifiedComplete(true);
       setIceStatus('Direct P2P Verified');
-      setStatusMessage(
-        result.savedToDisk
-          ? `Streamed directly to disk at ${formatDualSpeed(result.averageSpeedMBps, activeSpeedUnit)} · Decrypted & authenticated via AES-256-GCM.`
-          : `Received directly from sender at ${formatDualSpeed(result.averageSpeedMBps, activeSpeedUnit)} · Decrypted & verified locally.`
-      );
+      const doneMsg = result.savedToDisk
+        ? `Streamed directly to disk at ${formatDualSpeed(result.averageSpeedMBps, activeSpeedUnit)} · Decrypted & authenticated via AES-256-GCM.`
+        : savedNativePath
+          ? `Saved to ${savedNativePath} (${formatDualSpeed(result.averageSpeedMBps, activeSpeedUnit)}) · Decrypted & verified.`
+          : `Received directly from sender at ${formatDualSpeed(result.averageSpeedMBps, activeSpeedUnit)} · Decrypted & verified locally.`;
+      setStatusMessage(doneMsg);
+      showReceiverToast(savedNativePath ? `Saved to ${savedNativePath}` : `Downloaded ${meta.name}`);
     } catch (err) {
-      setDecryptError(err instanceof Error ? err.message : 'Direct P2P download failed.');
+      const errMsg = err instanceof Error ? err.message : 'Direct P2P download failed.';
+      setDecryptError(errMsg);
       setStatusMessage(null);
       setIceStatus(null);
+      showReceiverToast(errMsg);
     } finally {
       abortRef.current = null;
       setIsStreaming(false);
@@ -751,30 +780,6 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
                 </div>
               </div>
 
-              {serverlessAnswerToken && isStreaming && !verifiedComplete && (
-                <div className="rounded-2xl bg-[var(--md-primary-container)]/35 border border-[var(--md-primary)]/40 p-3.5 space-y-2 min-w-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[var(--md-on-surface)]">
-                      Step 2 of 2: Send Answer Code Back to Sender
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(serverlessAnswerToken).catch(() => {});
-                        setCopiedAnswer(true);
-                        window.setTimeout(() => setCopiedAnswer(false), 1800);
-                      }}
-                      className="min-h-[32px] px-3 py-1 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-xs font-medium cursor-pointer shrink-0"
-                    >
-                      {copiedAnswer ? 'Copied Answer' : 'Copy Answer'}
-                    </button>
-                  </div>
-                  <div className="px-3 py-2 rounded-xl bg-[var(--md-surface)] font-mono-tabular text-[11px] text-[var(--md-on-surface-variant)] break-all max-h-24 overflow-y-auto select-all">
-                    {serverlessAnswerToken}
-                  </div>
-                </div>
-              )}
-
               {decryptError && (
                 <p
                   role="alert"
@@ -966,30 +971,6 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
                 </div>
               )}
 
-              {serverlessAnswerToken && isStreaming && !verifiedComplete && (
-                <div className="rounded-2xl bg-[var(--md-primary-container)]/35 border border-[var(--md-primary)]/40 p-3.5 space-y-2 min-w-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[var(--md-on-surface)]">
-                      Step 2 of 2: Send Answer Code Back to Sender
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(serverlessAnswerToken).catch(() => {});
-                        setCopiedAnswer(true);
-                        window.setTimeout(() => setCopiedAnswer(false), 1800);
-                      }}
-                      className="min-h-[32px] px-3 py-1 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-xs font-medium cursor-pointer shrink-0"
-                    >
-                      {copiedAnswer ? 'Copied Answer' : 'Copy Answer'}
-                    </button>
-                  </div>
-                  <div className="px-3 py-2 rounded-xl bg-[var(--md-surface)] font-mono-tabular text-[11px] text-[var(--md-on-surface-variant)] break-all max-h-24 overflow-y-auto select-all">
-                    {serverlessAnswerToken}
-                  </div>
-                </div>
-              )}
-
               {decryptError && (
                 <p
                   role="alert"
@@ -1101,30 +1082,6 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
                 </div>
               )}
 
-              {serverlessAnswerToken && isStreaming && !verifiedComplete && (
-                <div className="rounded-2xl bg-[var(--md-primary-container)]/35 border border-[var(--md-primary)]/40 p-3.5 space-y-2 min-w-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[var(--md-on-surface)]">
-                      Step 2 of 2: Send Answer Code Back to Sender
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(serverlessAnswerToken).catch(() => {});
-                        setCopiedAnswer(true);
-                        window.setTimeout(() => setCopiedAnswer(false), 1800);
-                      }}
-                      className="min-h-[32px] px-3 py-1 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-xs font-medium cursor-pointer shrink-0"
-                    >
-                      {copiedAnswer ? 'Copied Answer' : 'Copy Answer'}
-                    </button>
-                  </div>
-                  <div className="px-3 py-2 rounded-xl bg-[var(--md-surface)] font-mono-tabular text-[11px] text-[var(--md-on-surface-variant)] break-all max-h-24 overflow-y-auto select-all">
-                    {serverlessAnswerToken}
-                  </div>
-                </div>
-              )}
-
               {decryptError && (
                 <p
                   role="alert"
@@ -1145,7 +1102,11 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
                   }
                   className="flex-1 min-h-[50px] px-6 py-3 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-sm font-medium hover:opacity-90 disabled:opacity-45 transition inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <Download className="w-4 h-4" aria-hidden="true" />
+                  {isStreaming ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Download className="w-4 h-4" aria-hidden="true" />
+                  )}
                   {isStreaming
                     ? 'Streaming Directly from Sender…'
                     : verifiedComplete
@@ -1252,6 +1213,15 @@ export const GlobalShareReceiver: React.FC<GlobalShareReceiverProps> = ({
 
       {/* Main Centered Material You Recipient Card */}
       <main className="flex-1 flex items-center justify-center p-4 sm:p-8 min-w-0 overflow-x-hidden">{cardBody}</main>
+      {receiverToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[60] max-w-[90vw] px-4 py-2.5 rounded-full bg-[var(--md-on-surface)] text-[var(--md-surface)] text-xs font-medium shadow-lg pb-safe"
+        >
+          {receiverToast}
+        </div>
+      )}
     </div>
   );
 };

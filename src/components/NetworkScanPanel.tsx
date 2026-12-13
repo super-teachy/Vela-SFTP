@@ -19,6 +19,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { formatClock, formatShortHash } from '../lib/format';
+import { triggerHapticFeedback } from '../lib/haptics';
 import {
   isBluetoothEnabled,
   isNfcEnabled,
@@ -60,6 +61,7 @@ interface NetworkScanPanelProps {
   onWriteNfcTag: () => void;
   onScanBluetooth: () => void;
   onToggleBleAdvertise?: () => void;
+  onDropFilesOnNearby?: (files: File[]) => void;
 }
 
 const PROXIMITY_MODE_OPTIONS: Array<{ id: ProximityMode; label: string }> = [
@@ -94,10 +96,12 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
   onWriteNfcTag,
   onScanBluetooth,
   onToggleBleAdvertise,
+  onDropFilesOnNearby,
 }) => {
   const [mediumFilter, setMediumFilter] = useState<MediumFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [isDraggingOverRadar, setIsDraggingOverRadar] = useState(false);
 
   const btActive = isBluetoothEnabled(proximityMode);
   const nfcActive = isNfcEnabled(proximityMode);
@@ -238,6 +242,150 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
             />
           )}
         </div>
+
+        {/* Interactive Sonar / Radar Canvas + Drag-and-Drop Zone */}
+        <div
+          onDragOver={(e) => {
+            if (!onDropFilesOnNearby) return;
+            e.preventDefault();
+            setIsDraggingOverRadar(true);
+          }}
+          onDragLeave={() => setIsDraggingOverRadar(false)}
+          onDrop={(e) => {
+            if (!onDropFilesOnNearby) return;
+            e.preventDefault();
+            setIsDraggingOverRadar(false);
+            const dropped = Array.from(e.dataTransfer.files || []);
+            if (dropped.length > 0) {
+              triggerHapticFeedback('tap');
+              onDropFilesOnNearby(dropped);
+            }
+          }}
+          className={`relative mt-4 rounded-3xl border overflow-hidden transition-all ${
+            isDraggingOverRadar
+              ? 'border-[var(--md-primary)] bg-[var(--md-primary-container)]/35 scale-[0.995]'
+              : 'border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)]'
+          }`}
+        >
+          <div className="relative h-64 sm:h-72 w-full flex items-center justify-center overflow-hidden">
+            {/* Concentric Sonar Pulse Rings */}
+            {[1, 2, 3].map((ring) => (
+              <motion.div
+                key={ring}
+                aria-hidden="true"
+                className="absolute rounded-full border border-[var(--md-primary)]/25 pointer-events-none"
+                style={{ width: `${ring * 76}px`, height: `${ring * 76}px` }}
+                animate={
+                  isScanning || autoScanEnabled
+                    ? { scale: [0.95, 1.06, 0.95], opacity: [0.45, 0.15, 0.45] }
+                    : undefined
+                }
+                transition={{
+                  duration: 2.6,
+                  delay: ring * 0.45,
+                  repeat: Infinity,
+                  ease: 'easeInOut',
+                }}
+              />
+            ))}
+
+            {/* Central Self Beacon */}
+            <div className="relative z-10 flex flex-col items-center pointer-events-none">
+              <div className="w-14 h-14 rounded-2xl bg-[var(--md-primary)] text-[var(--md-on-primary)] flex items-center justify-center shadow-sm">
+                <Radar className={`w-6 h-6 ${isScanning ? 'animate-spin' : ''}`} aria-hidden="true" />
+              </div>
+              <span className="mt-1.5 px-2.5 py-0.5 rounded-full bg-[var(--md-surface)] border border-[var(--md-outline-variant)] text-[10px] font-semibold text-[var(--md-on-surface)]">
+                This Device
+              </span>
+            </div>
+
+            {/* Clickable Discovered Peer Avatars on Radar Orbit */}
+            {filteredDevices
+              .filter((d) => d.id !== selfDeviceId)
+              .slice(0, 8)
+              .map((peer, idx, arr) => {
+                const total = Math.max(1, arr.length);
+                const angle = (-55 + (idx * 360) / total) * (Math.PI / 180);
+                const radiusPct = idx % 2 === 0 ? 34 : 42;
+                const leftPct = 50 + Math.cos(angle) * radiusPct;
+                const topPct = 50 + Math.sin(angle) * radiusPct;
+                const PeerIcon = peer.isHostReceiver
+                  ? Server
+                  : peer.role === 'android'
+                    ? Smartphone
+                    : Laptop;
+                const linkBadge =
+                  peer.medium === 'bluetooth'
+                    ? 'BLE'
+                    : peer.medium === 'nfc'
+                      ? 'NFC'
+                      : peer.ipAddress.startsWith('192.168.43.') || peer.ipAddress.startsWith('192.168.49.')
+                        ? 'Hotspot'
+                        : peer.medium === 'wifi'
+                          ? 'Wi-Fi LAN'
+                          : 'Direct P2P';
+
+                return (
+                  <button
+                    key={peer.id}
+                    type="button"
+                    onClick={() => {
+                      triggerHapticFeedback('tap');
+                      onConnectDevice(peer);
+                    }}
+                    style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2 z-20 group flex flex-col items-center cursor-pointer active:scale-95 transition-transform"
+                    title={`1-tap connect to ${peer.deviceName} (${peer.ipAddress})`}
+                  >
+                    <span className="w-11 h-11 rounded-2xl bg-[var(--md-surface-container-high)] border border-[var(--md-primary)]/50 text-[var(--md-primary)] group-hover:bg-[var(--md-primary)] group-hover:text-[var(--md-on-primary)] flex items-center justify-center shadow-xs transition-colors">
+                      <PeerIcon className="w-5 h-5" aria-hidden="true" />
+                    </span>
+                    <span className="mt-1 px-2 py-0.5 rounded-full bg-[var(--md-surface)]/95 border border-[var(--md-outline-variant)] text-[10px] font-semibold text-[var(--md-on-surface)] max-w-[110px] truncate">
+                      {peer.deviceName}
+                    </span>
+                    <span className="text-[9px] font-mono-tabular text-[var(--md-on-surface-variant)] bg-[var(--md-surface)]/85 px-1.5 rounded-full">
+                      {linkBadge} · {peer.ipAddress}
+                    </span>
+                  </button>
+                );
+              })}
+
+            {filteredDevices.filter((d) => d.id !== selfDeviceId).length === 0 && (
+              <div className="absolute bottom-3 inset-x-4 text-center">
+                {isScanning ? (
+                  <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[var(--md-surface)] border border-[var(--md-outline-variant)] text-xs text-[var(--md-on-surface-variant)]">
+                    <span className="w-2 h-2 rounded-full bg-[var(--md-primary)] animate-ping" />
+                    Scanning Wi-Fi LAN, Hotspot &amp; mDNS peers…
+                  </div>
+                ) : (
+                  <span className="text-xs text-[var(--md-on-surface-variant)]">
+                    {onDropFilesOnNearby
+                      ? 'Tap a discovered peer avatar for 1-tap transfer or drop files here'
+                      : 'Tap Scan Now to probe Wi-Fi LAN & mDNS peers'}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Skeleton Loader while initial scan is running */}
+        {isScanning && filteredDevices.length === 0 && (
+          <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3" aria-label="Scanning for devices">
+            {[0, 1].map((skeleton) => (
+              <div
+                key={skeleton}
+                className="p-4 rounded-2xl border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] animate-pulse flex items-center gap-3"
+              >
+                <div className="w-10 h-10 rounded-2xl bg-[var(--md-surface-container)] shrink-0" />
+                <div className="flex-1 space-y-2">
+                  <div className="h-3.5 w-2/3 rounded bg-[var(--md-surface-container)]" />
+                  <div className="h-2.5 w-1/2 rounded bg-[var(--md-surface-container)]" />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* NFC & Bluetooth Proximity Communication Controls */}
         <div className="py-4 border-b border-[var(--md-outline-variant)] space-y-3.5">

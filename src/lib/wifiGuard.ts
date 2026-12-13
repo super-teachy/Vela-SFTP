@@ -109,6 +109,20 @@ export const WIFI_RADIO_PROFILES: WifiRadioProfile[] = [
       'IEEE 802.11g (Wi-Fi 3) is blocked. Reconnect to a 5 GHz or 6 GHz Wi-Fi 5+ access point.',
   },
   {
+    id: 'wifi-off',
+    headerCode: 'wifi-off',
+    medium: 'wifi',
+    generationLabel: 'Wi-Fi is Off',
+    ieeeLabel: 'Disabled',
+    bandLabel: 'Off',
+    channelWidth: '0 MHz',
+    maxLinkMbps: 0,
+    typicalThroughputMBps: 0,
+    compliant: false,
+    blockReason:
+      'Wi-Fi is completely disabled. Tap Select Wi-Fi 6 profile to open Android Wi-Fi settings and connect to a 5 GHz or 6 GHz network.',
+  },
+  {
     id: 'cellular',
     headerCode: 'cellular',
     medium: 'wifi',

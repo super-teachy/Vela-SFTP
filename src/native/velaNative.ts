@@ -229,6 +229,9 @@ export interface DiagnosticsRuntimeState {
 }
 
 export interface VelaNativePlugin {
+  requestEnableBluetooth(): Promise<{ enabled: boolean }>;
+  openWifiSelector(): Promise<{ success: boolean }>;
+  startNfcBeam(): Promise<{ beaming: boolean }>;
   checkVelaPermissions(options?: {
     scope?: 'ble' | 'wifi' | 'discovery' | 'notifications' | 'all';
   }): Promise<VelaPermissionsStatus>;
@@ -327,8 +330,8 @@ export function isVelaNativeAvailable(): boolean {
 }
 
 export function mapNativeWifiStandardToId(info: WifiLinkInfo): WifiStandardId {
-  if (!info.connected) {
-    return info.wifiStandard === 'cellular' ? 'cellular' : '802.11g';
+  if (!info.connected || info.wifiStandard === 'off') {
+    return info.wifiStandard === 'off' ? 'wifi-off' : (info.wifiStandard === 'cellular' ? 'cellular' : '802.11g');
   }
   switch (info.wifiStandard) {
     case 'ethernet':

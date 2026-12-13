@@ -465,3 +465,129 @@ export async function scanBluetoothNearbyPeer(handshakePayload?: {
     );
   }
 }
+
+export interface LanSubnetProbeOptions {
+  localIps?: string[];
+  ports?: number[];
+  timeoutMs?: number;
+  concurrency?: number;
+  signal?: AbortSignal;
+}
+
+function extractSubnetPrefixes(localIps: string[]): string[] {
+  const prefixes = new Set<string>();
+  for (const ip of localIps) {
+    const match = /^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/.exec(ip.trim());
+    if (match) {
+      prefixes.add(match[1]);
+    }
+  }
+  if (prefixes.size === 0) {
+    prefixes.add('192.168.1');
+    prefixes.add('192.168.0');
+    prefixes.add('192.168.43');
+  }
+  return [...prefixes].slice(0, 3);
+}
+
+/**
+ * Fast bounded LAN subnet probe (192.168.x.1-254) for discovering Vela SFTP peers
+ * on the same Wi-Fi or mobile hotspot without requiring a pre-configured relay URL.
+ */
+export async function probeLanSubnetForVelaPeers(
+  options: LanSubnetProbeOptions = {}
+): Promise<DiscoveredDevice[]> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return [];
+
+  const localIps = options.localIps ?? [];
+  const excludeSet = new Set(localIps.map((ip) => ip.trim()));
+  const prefixes = extractSubnetPrefixes(localIps);
+  const ports = options.ports?.length ? options.ports : [3000];
+  const timeoutMs = options.timeoutMs ?? 450;
+  const concurrency = Math.max(8, Math.min(48, options.concurrency ?? 32));
+
+  const targets: Array<{ ip: string; port: number }> = [];
+  for (const prefix of prefixes) {
+    for (let octet = 1; octet <= 254; octet++) {
+      const ip = `${prefix}.${octet}`;
+      if (excludeSet.has(ip)) continue;
+      for (const port of ports) {
+        targets.push({ ip, port });
+      }
+    }
+  }
+
+  const found = new Map<string, DiscoveredDevice>();
+  let cursor = 0;
+
+  const probeOne = async (ip: string, port: number): Promise<void> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = () => controller.abort();
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    const started = performance.now();
+
+    try {
+      const res = await fetch(`http://${ip}:${port}/api/discovery/scan`, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (!res.ok) return;
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('application/json')) return;
+      const data = (await res.json()) as {
+        devices?: DiscoveredDevice[];
+      };
+      const rttMs = Math.max(1, Math.round(performance.now() - started));
+      if (Array.isArray(data.devices) && data.devices.length > 0) {
+        for (const dev of data.devices) {
+          if (!dev || !dev.id) continue;
+          found.set(dev.id, {
+            ...dev,
+            ipAddress: dev.ipAddress || ip,
+            rttMs: typeof dev.rttMs === 'number' ? dev.rttMs : rttMs,
+            lastSeenAt: Date.now(),
+          });
+        }
+      } else {
+        found.set(`lan-${ip}:${port}`, {
+          id: `lan-${ip}:${port}`,
+          deviceName: `Vela Peer (${ip})`,
+          role: 'desktop',
+          medium: 'wifi',
+          proximityMode: 'off',
+          proximityRadios: [],
+          linkStandard: '802.11ax',
+          linkLabel: 'LAN Subnet Probe · Wi-Fi',
+          linkSpeedMbps: 1200,
+          ipAddress: ip,
+          sftpPort: 2222,
+          compliant: true,
+          sessionCode: null,
+          fingerprint: `LAN:${ip}`,
+          lastSeenAt: Date.now(),
+          rttMs,
+        });
+      }
+    } catch {
+      // Host unreachable or timed out
+    } finally {
+      window.clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+    }
+  };
+
+  const workers = Array.from({ length: Math.min(concurrency, targets.length) }, async () => {
+    while (cursor < targets.length) {
+      if (options.signal?.aborted) break;
+      const idx = cursor++;
+      const target = targets[idx];
+      await probeOne(target.ip, target.port);
+    }
+  });
+
+  await Promise.all(workers);
+  return [...found.values()];
+}
+

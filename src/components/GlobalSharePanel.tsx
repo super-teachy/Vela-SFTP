@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { motion } from 'motion/react';
 import QRCode from 'qrcode';
 import {
   ArrowDownToLine,
@@ -903,6 +904,28 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
                   {showPassphrase ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
+              {passphrase.length > 0 && (
+                <div className="flex items-center justify-between gap-2 text-[11px] pt-0.5">
+                  <span className="text-[var(--md-on-surface-variant)]">
+                    PBKDF2-SHA256 local key derivation
+                  </span>
+                  <span
+                    className={`font-semibold ${
+                      passphrase.length < 4
+                        ? 'text-[var(--md-error)]'
+                        : passphrase.length >= 8 || /[^0-9]/.test(passphrase)
+                          ? 'text-[var(--md-success)]'
+                          : 'text-[var(--md-primary)]'
+                    }`}
+                  >
+                    {passphrase.length < 4
+                      ? 'Too short (min 4)'
+                      : passphrase.length >= 8 || /[^0-9]/.test(passphrase)
+                        ? 'Strong'
+                        : 'Good (6+ PIN)'}
+                  </span>
+                </div>
+              )}
 
             </div>
           )}
@@ -1359,97 +1382,78 @@ export const GlobalSharePanel: React.FC<GlobalSharePanelProps> = ({
                     {share.shareUrl}
                   </div>
 
-                  {/* Always-Expanded 2-Step Serverless WebRTC Handshake Banner */}
-                  {share.transport === 'webrtc-serverless' && onAcceptServerlessAnswer && (
-                    <div className="rounded-2xl bg-[var(--md-primary-container)]/35 border border-[var(--md-primary)]/40 p-4 space-y-3 min-w-0">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs sm:text-sm font-semibold text-[var(--md-on-surface)]">
-                          Step 1: Send Link/Offer to Receiver → Step 2: Paste Receiver&apos;s Answer Code
-                        </span>
-                        <span className="font-mono-tabular text-[11px] px-2.5 py-0.5 rounded-full bg-[var(--md-surface)] border border-[var(--md-outline-variant)] text-[var(--md-on-surface-variant)]">
-                          {share.shareUrl.length} chars · No signaling server needed
-                        </span>
-                      </div>
-
-                      <ol className="space-y-1.5 text-xs text-[var(--md-on-surface-variant)] list-decimal list-inside">
-                        <li>
-                          <strong className="text-[var(--md-on-surface)]">
-                            Step 1 — Send link to receiver:
-                          </strong>{' '}
-                          Tap Copy Link or Share above. When the receiver opens it and clicks{' '}
-                          <em>Connect &amp; Download</em>, their device generates an Answer Code.
-                        </li>
-                        <li>
-                          <strong className="text-[var(--md-on-surface)]">
-                            Step 2 — Paste receiver&apos;s Answer Code below:
-                          </strong>{' '}
-                          Apply it here to start streaming directly over WebRTC.
-                        </li>
-                      </ol>
-
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          type="text"
-                          value={answerDrafts[share.shareId] || ''}
-                          onChange={(e) =>
-                            setAnswerDrafts((prev) => ({
-                              ...prev,
-                              [share.shareId]: e.target.value,
-                            }))
-                          }
-                          placeholder="Paste receiver’s Answer Code here (z.…)…"
-                          aria-label="Paste receiver Answer Code"
-                          className="flex-1 min-w-0 min-h-[42px] px-3 py-1.5 rounded-xl bg-[var(--md-surface)] border border-[var(--md-outline-variant)] font-mono-tabular text-xs text-[var(--md-on-surface)] placeholder:font-sans focus:border-[var(--md-primary)] focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          disabled={applyingAnswerId === share.shareId}
-                          onClick={() => void handleApplyServerlessAnswer(share.shareId)}
-                          className="min-h-[42px] px-4 py-1.5 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-xs font-semibold hover:opacity-90 disabled:opacity-50 transition whitespace-nowrap cursor-pointer shrink-0"
-                        >
-                          {applyingAnswerId === share.shareId
-                            ? 'Connecting…'
-                            : 'Apply Answer & Stream'}
-                        </button>
-                      </div>
-                      {answerFeedback[share.shareId] && (
-                        <p
-                          className={`text-xs ${
-                            answerFeedback[share.shareId].ok
-                              ? 'text-[var(--md-success)]'
-                              : 'text-[var(--md-error)]'
-                          }`}
-                        >
-                          {answerFeedback[share.shareId].msg}
-                        </p>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Optional Expandable Scannable Global QR Code */}
+                  {/* Animated Bottom Sheet Modal for QR Code & Link Sharing */}
                   {qrOpen && (
-                    <div className="flex items-center gap-4 pt-1">
-                      <div className="w-32 h-32 rounded-2xl bg-white p-2 border border-[var(--md-outline-variant)] shrink-0 flex items-center justify-center">
-                        {qrMap[share.shareId] ? (
-                          <img
-                            src={qrMap[share.shareId]}
-                            alt={`QR code for direct P2P share of ${share.name}`}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-contain"
-                          />
-                        ) : (
-                          <span className="text-[11px] text-slate-500">Generating…</span>
-                        )}
-                      </div>
-                      <p className="text-xs text-[var(--md-on-surface-variant)] max-w-sm leading-relaxed">
-                        Scan this QR code from any phone or computer on the internet to connect directly
-                        to your device via WebRTC and{' '}
-                        {share.shareType === 'folder'
-                          ? 'unlock & choose files from '
-                          : 'decrypt '}
-                        <strong className="text-[var(--md-on-surface)]">{share.name}</strong> with zero
-                        server storage.
-                      </p>
+                    <div
+                      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/55 backdrop-blur-xs p-0 sm:p-4"
+                      role="dialog"
+                      aria-modal="true"
+                      aria-label={`Share QR code for ${share.name}`}
+                      onClick={() => setExpandedQrId(null)}
+                    >
+                      <motion.div
+                        initial={{ y: 48, opacity: 0 }}
+                        animate={{ y: 0, opacity: 1 }}
+                        transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+                        onClick={(e) => e.stopPropagation()}
+                        className="w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] bg-[var(--md-surface-container-high)] border border-[var(--md-outline-variant)] p-5 sm:p-6 pb-safe space-y-4 shadow-xl"
+                      >
+                        <div className="w-10 h-1 rounded-full bg-[var(--md-outline-variant)] mx-auto sm:hidden" />
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <h4 className="text-sm sm:text-base font-semibold text-[var(--md-on-surface)] truncate">
+                              Scan to Receive · {share.name}
+                            </h4>
+                            <p className="text-xs text-[var(--md-on-surface-variant)]">
+                              Direct WebRTC P2P · Unlock with your Password / PIN
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setExpandedQrId(null)}
+                            className="min-h-[36px] px-3 rounded-full border border-[var(--md-outline-variant)] text-xs font-medium text-[var(--md-on-surface)] hover:bg-[var(--md-surface-container-low)] cursor-pointer"
+                          >
+                            Done
+                          </button>
+                        </div>
+
+                        <div className="flex flex-col items-center gap-3 py-2">
+                          <div className="w-48 h-48 rounded-2xl bg-white p-3 border border-[var(--md-outline-variant)] flex items-center justify-center">
+                            {qrMap[share.shareId] ? (
+                              <img
+                                src={qrMap[share.shareId]}
+                                alt={`QR code for direct P2P share of ${share.name}`}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-contain"
+                              />
+                            ) : (
+                              <span className="text-xs text-slate-500">Generating QR…</span>
+                            )}
+                          </div>
+                          <div className="w-full px-3 py-2 rounded-xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] font-mono-tabular text-xs text-[var(--md-on-surface)] text-center break-all select-all">
+                            {share.shareUrl}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyUrl(share)}
+                            className="flex-1 min-h-[44px] px-4 py-2 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-xs sm:text-sm font-semibold active:scale-95 transition cursor-pointer"
+                          >
+                            {copiedId === share.shareId ? 'Link Copied!' : 'Copy Share Link'}
+                          </button>
+                          {share.sharePassword && (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopySharePassword(share)}
+                              className="min-h-[44px] px-4 py-2 rounded-full bg-[var(--md-secondary-container)] text-[var(--md-on-secondary-container)] text-xs sm:text-sm font-semibold active:scale-95 transition cursor-pointer"
+                            >
+                              {copiedSharePasswordId === share.shareId ? 'PIN Copied' : 'Copy PIN'}
+                            </button>
+                          )}
+                        </div>
+                      </motion.div>
                     </div>
                   )}
                 </li>

@@ -5,8 +5,11 @@ import {
   ArrowUpRight,
   Clock,
   Download,
+  FolderOpen,
+  Pause,
   Play,
   Send,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -15,10 +18,12 @@ import {
   formatEta,
   formatSpeedByUnit,
 } from '../lib/format';
+import { getSavedTurnServerConfig } from '../lib/serverConfig';
 import type {
   ActiveDownloadState,
   MultiRadioFusionProfile,
   ProximityMode,
+  SpeedSample,
   SpeedUnit,
   TransferItem,
   WifiRadioProfile,
@@ -26,6 +31,7 @@ import type {
 
 interface TransferDashboardProps {
   queue: TransferItem[];
+  samples?: SpeedSample[];
   activeUpload: TransferItem | undefined;
   activeDownload: ActiveDownloadState | null;
   currentUploadMBps: number;
@@ -37,7 +43,11 @@ interface TransferDashboardProps {
   speedUnit: SpeedUnit;
   hasDownloadableFiles: boolean;
   hasTransferDestination?: boolean;
+  allPaused?: boolean;
+  activeTransportLabel?: 'Direct LAN' | 'WebRTC P2P' | 'TURN Relay';
   onStartQueuedTransfers?: () => void;
+  onTogglePauseAll?: () => void;
+  onCancelActiveTransfer?: () => void;
   onToggleTurboFusion: (enabled: boolean) => void;
   onChangeProximityMode: (mode: ProximityMode) => void;
   onRunDuplexDemo: () => void;
@@ -46,6 +56,7 @@ interface TransferDashboardProps {
 
 export const TransferDashboard: React.FC<TransferDashboardProps> = ({
   queue,
+  samples = [],
   activeUpload,
   activeDownload,
   currentUploadMBps,
@@ -57,7 +68,11 @@ export const TransferDashboard: React.FC<TransferDashboardProps> = ({
   speedUnit,
   hasDownloadableFiles,
   hasTransferDestination = false,
+  allPaused = false,
+  activeTransportLabel,
   onStartQueuedTransfers,
+  onTogglePauseAll,
+  onCancelActiveTransfer,
   onToggleTurboFusion,
   onChangeProximityMode,
   onRunDuplexDemo,
@@ -122,6 +137,35 @@ export const TransferDashboard: React.FC<TransferDashboardProps> = ({
               : 'Ready to transfer';
 
   const isStreamActive = Boolean(activeUpload || activeDownload);
+  const resolvedTransportLabel =
+    activeTransportLabel ||
+    (getSavedTurnServerConfig().urls ? 'TURN Relay' : wifiProfile.compliant ? 'Direct LAN' : 'WebRTC P2P');
+
+  const sparkSamples = samples.slice(-24);
+  const sparkMax = Math.max(
+    1,
+    ...sparkSamples.map((s) => Math.max(s.uploadMBps, s.downloadMBps))
+  );
+  const sparkUpPath =
+    sparkSamples.length > 1
+      ? sparkSamples
+          .map((s, idx) => {
+            const x = (idx / (sparkSamples.length - 1)) * 160;
+            const y = 30 - Math.min(28, (s.uploadMBps / sparkMax) * 26);
+            return `${idx === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
+          })
+          .join(' ')
+      : '';
+  const sparkDownPath =
+    sparkSamples.length > 1
+      ? sparkSamples
+          .map((s, idx) => {
+            const x = (idx / (sparkSamples.length - 1)) * 160;
+            const y = 30 - Math.min(28, (s.downloadMBps / sparkMax) * 26);
+            return `${idx === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
+          })
+          .join(' ')
+      : '';
 
   return (
     <section
@@ -177,6 +221,11 @@ export const TransferDashboard: React.FC<TransferDashboardProps> = ({
           </div>
 
           <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5 mb-1">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--md-secondary-container)] text-[var(--md-on-secondary-container)] text-[10px] font-semibold">
+                {resolvedTransportLabel}
+              </span>
+            </div>
             <div className="font-display text-base sm:text-lg font-bold text-[var(--md-on-surface)] truncate">
               {activeHeadline}
             </div>
@@ -244,14 +293,44 @@ export const TransferDashboard: React.FC<TransferDashboardProps> = ({
 
         {/* Column 3: Estimated Time Remaining + Quick Test Controls */}
         <div className="lg:col-span-4 min-w-0 flex flex-col justify-between gap-3.5">
-          <div>
-            <div className="text-xs text-[var(--md-on-surface-variant)] inline-flex items-center gap-1.5">
-              <Clock className="w-3.5 h-3.5 text-[var(--md-primary)]" aria-hidden="true" />
-              Time Remaining
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-xs text-[var(--md-on-surface-variant)] inline-flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-[var(--md-primary)]" aria-hidden="true" />
+                Time Remaining
+              </div>
+              <div className="font-mono-tabular text-3xl font-bold text-[var(--md-on-surface)] mt-1 leading-none">
+                {isStreamActive ? formatEta(overallEtaSeconds) : '—'}
+              </div>
             </div>
-            <div className="font-mono-tabular text-3xl font-bold text-[var(--md-on-surface)] mt-1 leading-none">
-              {isStreamActive ? formatEta(overallEtaSeconds) : '—'}
-            </div>
+            {sparkSamples.length > 1 && (
+              <svg
+                width="160"
+                height="34"
+                viewBox="0 0 160 34"
+                className="shrink-0 opacity-90"
+                aria-label="Live throughput sparkline"
+              >
+                {sparkUpPath && (
+                  <path
+                    d={sparkUpPath}
+                    fill="none"
+                    stroke="var(--md-primary)"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                  />
+                )}
+                {sparkDownPath && (
+                  <path
+                    d={sparkDownPath}
+                    fill="none"
+                    stroke="var(--md-tertiary)"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                  />
+                )}
+              </svg>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -260,10 +339,41 @@ export const TransferDashboard: React.FC<TransferDashboardProps> = ({
                 type="button"
                 onClick={onStartQueuedTransfers}
                 disabled={!wifiProfile.compliant}
-                className="min-h-[42px] px-4 py-2 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-xs font-semibold hover:opacity-90 disabled:opacity-40 transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                className="min-h-[42px] px-4 py-2 rounded-full bg-[var(--md-primary)] text-[var(--md-on-primary)] text-xs font-semibold hover:opacity-90 active:scale-95 disabled:opacity-40 transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" aria-hidden="true" />
                 Start Transfer
+              </button>
+            )}
+
+            {(isStreamActive || pausedItems.length > 0) && onTogglePauseAll && (
+              <button
+                type="button"
+                onClick={onTogglePauseAll}
+                className="min-h-[42px] px-3.5 py-2 rounded-full border border-[var(--md-outline-variant)] bg-[var(--md-surface-container-low)] text-[var(--md-on-surface)] text-xs font-semibold hover:bg-[var(--md-surface-container)] active:scale-95 transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                {allPaused ? (
+                  <>
+                    <Play className="w-3.5 h-3.5 text-[var(--md-primary)]" aria-hidden="true" />
+                    Resume
+                  </>
+                ) : (
+                  <>
+                    <Pause className="w-3.5 h-3.5 text-[var(--md-primary)]" aria-hidden="true" />
+                    Pause
+                  </>
+                )}
+              </button>
+            )}
+
+            {isStreamActive && onCancelActiveTransfer && (
+              <button
+                type="button"
+                onClick={onCancelActiveTransfer}
+                className="min-h-[42px] px-3.5 py-2 rounded-full bg-[var(--md-error-container)] text-[var(--md-on-error-container)] text-xs font-semibold hover:opacity-90 active:scale-95 transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+                Cancel
               </button>
             )}
 
@@ -271,7 +381,7 @@ export const TransferDashboard: React.FC<TransferDashboardProps> = ({
               type="button"
               onClick={onRunDuplexDemo}
               disabled={!wifiProfile.compliant}
-              className="min-h-[42px] px-4 py-2 rounded-full bg-[var(--md-primary-container)] text-[var(--md-on-primary-container)] text-xs font-semibold hover:opacity-90 disabled:opacity-40 transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="min-h-[42px] px-4 py-2 rounded-full bg-[var(--md-primary-container)] text-[var(--md-on-primary-container)] text-xs font-semibold hover:opacity-90 active:scale-95 disabled:opacity-40 transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" aria-hidden="true" />
               Speed Test
@@ -281,10 +391,14 @@ export const TransferDashboard: React.FC<TransferDashboardProps> = ({
               type="button"
               onClick={onPullLatestToDesktop}
               disabled={!wifiProfile.compliant || !hasDownloadableFiles || Boolean(activeDownload)}
-              className="min-h-[42px] px-4 py-2 rounded-full bg-[var(--md-tertiary-container)] text-[var(--md-on-tertiary-container)] text-xs font-semibold hover:opacity-90 disabled:opacity-40 transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              className="min-h-[42px] px-4 py-2 rounded-full bg-[var(--md-tertiary-container)] text-[var(--md-on-tertiary-container)] text-xs font-semibold hover:opacity-90 active:scale-95 disabled:opacity-40 transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
             >
-              <Download className="w-3.5 h-3.5" aria-hidden="true" />
-              {activeDownload ? 'Pulling…' : 'Pull File'}
+              {hasDownloadableFiles ? (
+                <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+              ) : (
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+              {activeDownload ? 'Pulling…' : hasDownloadableFiles ? 'Open / Save Received' : 'Pull File'}
             </button>
           </div>
         </div>

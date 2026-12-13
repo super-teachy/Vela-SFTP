@@ -24,6 +24,7 @@ import {
 import { formatClock } from '../lib/format';
 import { isBluetoothEnabled, isNfcEnabled } from '../lib/proximityRadio';
 import {
+  getActiveSignalingMode,
   getDefaultPublicReceiverUrl,
   getEnvDefaultServerUrl,
   isLocalhostUrl,
@@ -80,6 +81,7 @@ interface SecurityRadioPanelProps {
   onDownloadAppZip: () => void;
   onCopyAppZipLink: () => void;
   serverBaseUrl: string;
+  firebaseSignalUrl?: string;
   publicReceiverUrl: string;
   effectiveShareBaseUrl: string;
   isNativeApp: boolean;
@@ -87,6 +89,8 @@ interface SecurityRadioPanelProps {
   serverReachable: boolean | null;
   onSaveServerUrl: (url: string) => void;
   onResetServerUrl: () => void;
+  onSaveFirebaseSignalUrl?: (url: string) => void;
+  onResetFirebaseSignalUrl?: () => void;
   onSavePublicReceiverUrl: (url: string) => void;
   onResetPublicReceiverUrl: () => void;
   directSftpConfig: DirectSftpConfig;
@@ -140,6 +144,7 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
   onDownloadAppZip,
   onCopyAppZipLink,
   serverBaseUrl,
+  firebaseSignalUrl = '',
   publicReceiverUrl,
   effectiveShareBaseUrl,
   isNativeApp,
@@ -147,6 +152,8 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
   serverReachable,
   onSaveServerUrl,
   onResetServerUrl,
+  onSaveFirebaseSignalUrl,
+  onResetFirebaseSignalUrl,
   onSavePublicReceiverUrl,
   onResetPublicReceiverUrl,
   directSftpConfig,
@@ -166,6 +173,7 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
   onTogglePublicIpLookup,
 }) => {
   const [serverDraft, setServerDraft] = React.useState(serverBaseUrl);
+  const [firebaseDraft, setFirebaseDraft] = React.useState(firebaseSignalUrl);
   const [receiverDraft, setReceiverDraft] = React.useState(publicReceiverUrl);
   const [sftpDraft, setSftpDraft] = React.useState<DirectSftpConfig>(directSftpConfig);
   const [turnDraft, setTurnDraft] = React.useState<TurnServerConfig>(getSavedTurnServerConfig);
@@ -175,6 +183,10 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
   React.useEffect(() => {
     setServerDraft(serverBaseUrl);
   }, [serverBaseUrl]);
+
+  React.useEffect(() => {
+    setFirebaseDraft(firebaseSignalUrl);
+  }, [firebaseSignalUrl]);
 
   React.useEffect(() => {
     setReceiverDraft(publicReceiverUrl);
@@ -493,6 +505,58 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
             )}
           </div>
         </form>
+
+        {onSaveFirebaseSignalUrl && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              onSaveFirebaseSignalUrl(firebaseDraft);
+            }}
+            className="pt-3 border-t border-[var(--md-outline-variant)] space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--md-on-surface)]">
+                  Firebase Realtime Database Signaling Fallback
+                </h3>
+                <p className="text-xs text-[var(--md-on-surface-variant)] mt-0.5">
+                  Free serverless internet signaling channel when no Node relay server is running. Used automatically by Android and GitHub Pages.
+                </p>
+              </div>
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--md-surface-container)] text-[11px] font-semibold text-[var(--md-on-surface-variant)]">
+                Mode: {getActiveSignalingMode()}
+              </span>
+            </div>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <input
+                type="url"
+                inputMode="url"
+                value={firebaseDraft}
+                onChange={(e) => setFirebaseDraft(e.target.value)}
+                placeholder="https://your-project-default-rtdb.firebaseio.com"
+                aria-label="Firebase Realtime Database Signaling URL"
+                className="flex-1 min-w-0 min-h-[44px] px-4 py-2 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] font-mono-tabular text-sm text-[var(--md-on-surface)] focus:border-[var(--md-primary)] focus:outline-none"
+              />
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="submit"
+                  className="min-h-[44px] px-4 py-2 rounded-full bg-[var(--md-secondary-container)] text-[var(--md-on-secondary-container)] text-xs sm:text-sm font-semibold hover:opacity-90 transition whitespace-nowrap cursor-pointer"
+                >
+                  Save Firebase URL
+                </button>
+                {firebaseSignalUrl && onResetFirebaseSignalUrl && (
+                  <button
+                    type="button"
+                    onClick={onResetFirebaseSignalUrl}
+                    className="min-h-[44px] px-4 py-2 rounded-full border border-[var(--md-outline-variant)] text-xs sm:text-sm font-medium text-[var(--md-on-surface)] hover:bg-[var(--md-surface-container-low)] transition whitespace-nowrap cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+          </form>
+        )}
 
         <form
           onSubmit={(event) => {

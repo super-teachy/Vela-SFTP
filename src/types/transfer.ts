@@ -27,7 +27,8 @@ export type WifiStandardId =
   | '802.11ac'
   | '802.11n'
   | '802.11g'
-  | 'cellular';
+  | 'cellular'
+  | 'wifi-off';
 
 export type WifiHeaderCode =
   | 'ethernet'
@@ -36,7 +37,8 @@ export type WifiHeaderCode =
   | '802.11ac'
   | '802.11n'
   | '802.11g'
-  | 'cellular';
+  | 'cellular'
+  | 'wifi-off';
 
 export interface WifiRadioProfile {
   id: WifiStandardId;

@@ -86,6 +86,7 @@ import {
   hasConfiguredServerUrl,
   hasConfiguredSignaling,
   isCapacitorNative,
+  isGitHubPagesStaticHostWithoutServer,
   normalizeFirebaseRtdbUrl,
   normalizeReceiverUrl,
   normalizeServerUrl,
@@ -643,6 +644,11 @@ export default function App() {
 
   // Run live hardware Wi-Fi 5+ & optional relay link RTT/throughput probe
   const runLinkProbe = useCallback(async () => {
+    if (isGitHubPagesStaticHostWithoutServer()) {
+      setLinkProbe(null);
+      setServerReachable(false);
+      return;
+    }
     setIsProbing(true);
     try {
       if (isVelaNativeAvailable()) {
@@ -2698,7 +2704,12 @@ export default function App() {
 
   // Auto-Scan LAN & Proximity Presence Announcer
   const announcePresence = useCallback(async () => {
-    if (isCapacitorNative() && !hasConfiguredServerUrl()) return;
+    if (
+      (isCapacitorNative() && !hasConfiguredServerUrl()) ||
+      isGitHubPagesStaticHostWithoutServer()
+    ) {
+      return;
+    }
     try {
       await fetch(apiUrl('/api/discovery/announce'), {
         method: 'POST',
@@ -2734,6 +2745,13 @@ export default function App() {
   const scanNetwork = useCallback(
     async (manual = false) => {
       const hasRelay = hasConfiguredServerUrl();
+      if (isGitHubPagesStaticHostWithoutServer()) {
+        setServerReachable(false);
+        setDiscoveredDevices((current) => (current.length ? [] : current));
+        setNetworkInterfaces((current) => (current.length ? [] : current));
+        setIsScanningNetwork(false);
+        return;
+      }
       if (isVelaNativeAvailable()) {
         if (manual) {
           setIsScanningNetwork(true);
@@ -2839,7 +2857,12 @@ export default function App() {
   useEffect(() => {
     const id = selfDeviceIdRef.current;
     const handleUnload = () => {
-      if (isCapacitorNative() && !hasConfiguredServerUrl()) return;
+      if (
+        (isCapacitorNative() && !hasConfiguredServerUrl()) ||
+        isGitHubPagesStaticHostWithoutServer()
+      ) {
+        return;
+      }
       void fetch(apiUrl(`/api/discovery/leave/${encodeURIComponent(id)}`), {
         method: 'DELETE',
         keepalive: true,

@@ -153,6 +153,11 @@ export function hasConfiguredServerUrl(): boolean {
   return Boolean(saved && !isFirebaseRtdbUrl(saved));
 }
 
+export function isGitHubPagesStaticHostWithoutServer(): boolean {
+  if (typeof window === 'undefined' || hasConfiguredServerUrl()) return false;
+  return window.location.hostname.toLowerCase().endsWith('.github.io');
+}
+
 export function shouldUseServerlessFallback(): boolean {
   return isCapacitorNative() && !hasConfiguredSignaling();
 }

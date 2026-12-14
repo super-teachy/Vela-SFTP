@@ -25,7 +25,7 @@ import {
   isNfcEnabled,
   type ProximityCapabilities,
 } from '../lib/proximityRadio';
-import { shareBaseUrl } from '../lib/serverConfig';
+import { isGitHubPagesStaticHostWithoutServer, shareBaseUrl } from '../lib/serverConfig';
 import type {
   DiscoveredDevice,
   NetworkInterfaceSummary,
@@ -232,6 +232,26 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
             </button>
           </div>
         </div>
+
+        {isGitHubPagesStaticHostWithoutServer() && (
+          <div
+            role="status"
+            className="mt-4 flex items-start gap-3 rounded-2xl border border-[var(--md-error)]/30 bg-[var(--md-error-container)]/35 p-4 text-[var(--md-on-surface)]"
+          >
+            <ShieldAlert
+              className="mt-0.5 h-5 w-5 shrink-0 text-[var(--md-error)]"
+              aria-hidden="true"
+            />
+            <div className="space-y-1 text-xs sm:text-sm">
+              <p className="font-semibold">GitHub Pages cannot host local-network discovery.</p>
+              <p className="text-[var(--md-on-surface-variant)]">
+                Run <code>npm run dev</code> on a computer on this Wi-Fi, then open{' '}
+                <code>http://&lt;LAN-IP&gt;:3000</code> on every device. You can also configure a
+                reachable Vela server URL in Settings.
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* Animated Material 3 Scan Sweep Track */}
         <div className="h-1 w-full bg-[var(--md-surface-container)] overflow-hidden relative">

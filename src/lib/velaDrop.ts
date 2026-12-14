@@ -1,4 +1,9 @@
-import { hasConfiguredServerUrl, isCapacitorNative, wsUrl } from './serverConfig';
+import {
+  hasConfiguredServerUrl,
+  isCapacitorNative,
+  isGitHubPagesStaticHostWithoutServer,
+  wsUrl,
+} from './serverConfig';
 import type {
   DeviceRole,
   DropDiscoveryMode,
@@ -162,9 +167,14 @@ export class VelaDropClient {
 
   private connect(): void {
     if (this.destroyed) return;
-    if (isCapacitorNative() && !hasConfiguredServerUrl()) {
+    if (
+      (isCapacitorNative() && !hasConfiguredServerUrl()) ||
+      isGitHubPagesStaticHostWithoutServer()
+    ) {
       this.callbacks.onConnectionChange(false);
-      this.callbacks.onStatusChange?.('local-wifi');
+      this.callbacks.onStatusChange?.(
+        isGitHubPagesStaticHostWithoutServer() ? 'offline' : 'local-wifi'
+      );
       return;
     }
 

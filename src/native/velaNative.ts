@@ -1,5 +1,8 @@
-import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import type { WifiStandardId } from '../types/transfer';
+
+export interface PluginListenerHandle {
+  remove(): Promise<void>;
+}
 
 export interface CheckWifiLinkOptions {
   strictWifi5Plus?: boolean;
@@ -323,15 +326,48 @@ export interface VelaNativePlugin {
   removeAllListeners(): Promise<void>;
 }
 
-export const VelaNative = registerPlugin<VelaNativePlugin>('VelaNative');
+export const VelaNative: VelaNativePlugin = new Proxy({} as VelaNativePlugin, {
+  get(_target, prop: string) {
+    if (prop === 'addListener') {
+      return async (_eventName: string, _listenerFunc: any): Promise<PluginListenerHandle> => {
+        return { async remove() {} };
+      };
+    }
+    if (prop === 'removeAllListeners') {
+      return async () => {};
+    }
+    return async (...args: any[]) => {
+      const vn = (window as any).VelaNative;
+      if (vn && typeof vn[prop] === 'function') {
+        const rawRes = vn[prop](...args.map((a) => (typeof a === 'object' ? JSON.stringify(a) : a)));
+        if (typeof rawRes === 'string') {
+          try {
+            return JSON.parse(rawRes);
+          } catch {
+            return rawRes;
+          }
+        }
+        return rawRes;
+      }
+      throw new Error(`Native bridge method window.VelaNative.${prop} is not available.`);
+    };
+  },
+});
+
+export function getVelaNative(): any | null {
+  if (typeof window !== 'undefined' && typeof (window as any).VelaNative !== 'undefined') {
+    return (window as any).VelaNative;
+  }
+  return null;
+}
 
 export function isVelaNativeAvailable(): boolean {
-  return Capacitor.isNativePlatform() && Capacitor.isPluginAvailable('VelaNative');
+  return typeof (window as any).VelaNative !== 'undefined';
 }
 
 export function mapNativeWifiStandardToId(info: WifiLinkInfo): WifiStandardId {
-  if (!info.connected || info.wifiStandard === 'off') {
-    return info.wifiStandard === 'off' ? 'wifi-off' : (info.wifiStandard === 'cellular' ? 'cellular' : '802.11g');
+  if (!info.connected || info.wifiStandard === 'off' || info.wifiStandard === 'wifi-off') {
+    return info.wifiStandard === 'cellular' ? 'cellular' : 'wifi-off';
   }
   switch (info.wifiStandard) {
     case 'ethernet':

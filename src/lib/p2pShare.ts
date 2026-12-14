@@ -54,9 +54,46 @@ export interface DiskWritableStream {
  * inside a user gesture so multi-gigabyte P2P downloads stream straight to storage with O(1) RAM.
  * Gracefully returns null inside iframes or browsers that do not support showSaveFilePicker.
  */
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
 export async function tryOpenDiskSaveStream(
   suggestedName: string
 ): Promise<{ stream: DiskWritableStream | null; cancelled: boolean }> {
+  if (typeof window !== 'undefined' && typeof (window as any).VelaNative !== 'undefined') {
+    const vn = (window as any).VelaNative;
+    if (typeof vn.openSaveStream === 'function') {
+      try {
+        const handleId = vn.openSaveStream(suggestedName, 'application/octet-stream');
+        if (handleId && handleId.length > 0) {
+          const stream: DiskWritableStream = {
+            async write(data: BufferSource) {
+              const bytes = new Uint8Array(data as ArrayBuffer);
+              const b64 = uint8ArrayToBase64(bytes);
+              vn.appendChunkBase64(handleId, b64);
+            },
+            async close() {
+              vn.closeSaveStream(handleId);
+            },
+            async abort() {
+              vn.closeSaveStream(handleId);
+            },
+          };
+          return { stream, cancelled: false };
+        }
+      } catch {
+        // fallback
+      }
+    }
+  }
+
   if (typeof window === 'undefined' || isCapacitorNative()) {
     return { stream: null, cancelled: false };
   }

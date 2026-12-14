@@ -40,6 +40,7 @@ interface TransferDashboardProps {
   wifiProfile: WifiRadioProfile;
   fusionProfile: MultiRadioFusionProfile;
   proximityMode: ProximityMode;
+  isNativePluginReady: boolean;
   speedUnit: SpeedUnit;
   hasDownloadableFiles: boolean;
   hasTransferDestination?: boolean;
@@ -65,6 +66,7 @@ export const TransferDashboard: React.FC<TransferDashboardProps> = ({
   wifiProfile,
   fusionProfile,
   proximityMode,
+  isNativePluginReady,
   speedUnit,
   hasDownloadableFiles,
   hasTransferDestination = false,
@@ -448,15 +450,16 @@ export const TransferDashboard: React.FC<TransferDashboardProps> = ({
 
         <div
           role="radiogroup"
-          aria-label="Choose Vela SFTP Bluetooth and NFC channel"
+          aria-label={`Choose Vela SFTP ${isNativePluginReady ? 'Bluetooth and NFC' : 'Bluetooth'} channel`}
           className="inline-flex items-center p-1 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] self-start sm:self-center shrink-0"
         >
-          {(
-            [
-              { id: 'nfc+bluetooth', label: 'NFC + BT' },
-              { id: 'bluetooth', label: 'Bluetooth' },
-              { id: 'nfc', label: 'NFC' },
-            ] as const
+          {(isNativePluginReady
+            ? [
+                { id: 'nfc+bluetooth', label: 'NFC + BT' },
+                { id: 'bluetooth', label: 'Bluetooth' },
+                { id: 'nfc', label: 'NFC' },
+              ] as const
+            : [{ id: 'bluetooth', label: 'Bluetooth' }] as const
           ).map((opt) => {
             const active = proximityMode === opt.id;
             return (

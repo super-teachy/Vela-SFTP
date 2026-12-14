@@ -1,7 +1,7 @@
 {
-  "name": "react-example",
+  "name": "vela-sftp",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "homepage": "https://super-teachy.github.io/Vela-SFTP",
   "scripts": {
@@ -10,17 +10,11 @@
     "build": "vite build",
     "predeploy": "npm run build",
     "deploy": "gh-pages -d dist",
-    "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
-    "@capacitor/android": "^9.1.1",
-    "@capacitor/app": "^9.0.2",
-    "@capacitor/core": "^9.1.1",
-    "@capacitor/filesystem": "^9.0.0",
-    "@capacitor/status-bar": "^9.0.2",
     "@fontsource/bricolage-grotesque": "^5.3.1",
     "@fontsource/jetbrains-mono": "^5.3.1",
     "@fontsource/plus-jakarta-sans": "^5.3.1",
@@ -30,6 +24,7 @@
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "jsqr": "^1.4.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "qrcode": "^1.5.4",
@@ -39,7 +34,6 @@
     "ws": "^8.23.2"
   },
   "devDependencies": {
-    "@capacitor/cli": "^9.1.1",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",

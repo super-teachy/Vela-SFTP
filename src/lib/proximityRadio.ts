@@ -29,42 +29,6 @@ export interface NfcPairingPayload {
   pairUrl: string;
 }
 
-interface WebNdefRecord {
-  recordType: string;
-  mediaType?: string;
-  data?: DataView;
-  encoding?: string;
-}
-
-interface WebNdefReadingEvent extends Event {
-  serialNumber?: string;
-  message: {
-    records: WebNdefRecord[];
-  };
-}
-
-interface WebNdefReader {
-  scan: (options?: { signal?: AbortSignal }) => Promise<void>;
-  write: (
-    message: {
-      records: Array<{
-        recordType: string;
-        mediaType?: string;
-        data: string | BufferSource;
-      }>;
-    },
-    options?: { signal?: AbortSignal }
-  ) => Promise<void>;
-  addEventListener: (
-    type: 'reading' | 'readingerror',
-    listener: (event: Event) => void
-  ) => void;
-  removeEventListener: (
-    type: 'reading' | 'readingerror',
-    listener: (event: Event) => void
-  ) => void;
-}
-
 interface WebBluetoothDevice {
   id: string;
   name?: string;
@@ -78,7 +42,7 @@ interface WebBluetoothDevice {
 interface WebBluetoothNavigator {
   bluetooth?: {
     requestDevice: (options: {
-      acceptAllDevices?: boolean;
+      filters?: Array<{ services?: string[] }>;
       optionalServices?: string[];
     }) => Promise<WebBluetoothDevice>;
     getAvailability?: () => Promise<boolean>;
@@ -89,10 +53,17 @@ export function getProximityCapabilities(): ProximityCapabilities {
   if (typeof window === 'undefined') {
     return { webNfcSupported: false, webBluetoothSupported: false, secureContext: false };
   }
-  const win = window as unknown as Record<string, unknown>;
+  const win = window as any;
+  if (typeof win.VelaNative !== 'undefined') {
+    return {
+      webNfcSupported: true,
+      webBluetoothSupported: true,
+      secureContext: true,
+    };
+  }
   const nav = navigator as unknown as WebBluetoothNavigator;
   return {
-    webNfcSupported: typeof win.NDEFReader === 'function',
+    webNfcSupported: false,
     webBluetoothSupported: Boolean(nav.bluetooth && typeof nav.bluetooth.requestDevice === 'function'),
     secureContext: Boolean(window.isSecureContext),
   };
@@ -214,16 +185,6 @@ export function getMultiRadioFusionProfile(
   };
 }
 
-function decodeNdefDataView(view: DataView | undefined, encoding = 'utf-8'): string {
-  if (!view) return '';
-  try {
-    const decoder = new TextDecoder(encoding);
-    return decoder.decode(view);
-  } catch {
-    return '';
-  }
-}
-
 function extractPairCodeFromText(raw: string): string | null {
   try {
     const url = new URL(raw);
@@ -239,133 +200,64 @@ function extractPairCodeFromText(raw: string): string | null {
   return null;
 }
 
-/**
- * Starts a real Web NFC (NDEFReader) listener to detect nearby Vela SFTP peers or pairing tags.
- */
+/** Starts the native Android NFC listener when the native bridge is available. */
 export async function startNfcPeerListener(params: {
   signal: AbortSignal;
   onPeerDetected: (peer: DiscoveredDevice, sessionCode: string | null) => void;
   onError: (message: string) => void;
 }): Promise<void> {
-  const win = window as unknown as { NDEFReader?: new () => WebNdefReader };
-  if (typeof win.NDEFReader !== 'function') {
-    throw new Error(
-      isCapacitorNative()
-        ? 'Web NFC NDEFReader is unavailable inside Android WebView. Use Bluetooth LE GATT or LAN mDNS discovery on this device.'
-        : 'Web NFC requires Chrome on Android with NFC enabled over HTTPS. You can still use Bluetooth or LAN Auto-Scan on this device.'
-    );
-  }
-
-  const reader = new win.NDEFReader();
-  const onReading = (rawEvt: Event) => {
-    const evt = rawEvt as WebNdefReadingEvent;
-    const serial = evt.serialNumber || `nfc-${Date.now().toString(36)}`;
-    let sessionCode: string | null = null;
-    let deviceName = 'NFC Vela SFTP Peer';
-    let role: DeviceRole = 'android';
-    let fingerprint = `NFC:${serial.slice(0, 16)}`;
-    let sftpPort = 2222;
-
-    for (const record of evt.message.records) {
-      const text = decodeNdefDataView(record.data, record.encoding || 'utf-8');
-      if (!text) continue;
-
-      if (record.recordType === 'mime' && record.mediaType === VELA_NFC_MIME_TYPE) {
-        try {
-          const parsed = JSON.parse(text) as Partial<NfcPairingPayload>;
-          if (parsed.sessionCode && /^[A-Z0-9]{6}$/i.test(parsed.sessionCode)) {
-            sessionCode = parsed.sessionCode.toUpperCase();
-          }
-          if (typeof parsed.deviceName === 'string' && parsed.deviceName.trim()) {
-            deviceName = parsed.deviceName.trim().slice(0, 64);
-          }
-          if (parsed.role === 'desktop' || parsed.role === 'android') {
-            role = parsed.role;
-          }
-          if (typeof parsed.fingerprint === 'string' && parsed.fingerprint.trim()) {
-            fingerprint = parsed.fingerprint.trim().slice(0, 48);
-          }
-          if (typeof parsed.sftpPort === 'number' && parsed.sftpPort > 0) {
-            sftpPort = parsed.sftpPort;
-          }
-        } catch {
-          // ignore malformed JSON NDEF record
-        }
-      } else if (!sessionCode) {
-        const extracted = extractPairCodeFromText(text);
-        if (extracted) {
-          sessionCode = extracted;
-        }
-      }
-    }
-
-    const peer: DiscoveredDevice = {
-      id: `nfc-${serial.replace(/[^a-zA-Z0-9_-]/g, '') || Date.now()}`,
-      deviceName,
-      role,
-      medium: 'nfc',
-      proximityMode: 'nfc',
-      proximityRadios: ['nfc'],
-      nfcSerialNumber: serial,
-      linkStandard: 'nfc-ndef',
-      linkLabel: 'NFC Tap · ISO 14443 / NDEF',
-      linkSpeedMbps: 1,
-      ipAddress: 'NFC Proximity Tap',
-      sftpPort,
-      compliant: true,
-      sessionCode,
-      fingerprint,
-      lastSeenAt: Date.now(),
-      rttMs: 1,
+  const win = window as any;
+  if (typeof win.VelaNative !== 'undefined' && typeof win.VelaNative.startNfcBeam === 'function') {
+    win.VelaNative.startNfcBeam();
+    const handleNativeNfc = (evt: Event) => {
+      const detail = (evt as CustomEvent).detail;
+      const serial = detail?.serial || `nfc-${Date.now().toString(36)}`;
+      const peer: DiscoveredDevice = {
+        id: `nfc-${serial}`,
+        deviceName: 'NFC Vela SFTP Peer',
+        role: 'android',
+        medium: 'nfc',
+        proximityMode: 'nfc',
+        proximityRadios: ['nfc'],
+        nfcSerialNumber: serial,
+        linkStandard: 'nfc-ndef',
+        linkLabel: 'NFC Tap · Native Android Beam',
+        linkSpeedMbps: 1,
+        ipAddress: 'NFC Proximity Tap',
+        sftpPort: 2222,
+        compliant: true,
+        sessionCode: detail?.text ? extractPairCodeFromText(detail.text) : null,
+        fingerprint: `NFC:${serial.slice(0, 16)}`,
+        lastSeenAt: Date.now(),
+        rttMs: 1,
+      };
+      params.onPeerDetected(peer, peer.sessionCode);
     };
-
-    params.onPeerDetected(peer, sessionCode);
-  };
-
-  const onReadingError = () => {
-    params.onError('Could not read NFC tag or peer device. Hold devices back-to-back and retry.');
-  };
-
-  reader.addEventListener('reading', onReading);
-  reader.addEventListener('readingerror', onReadingError);
-
-  params.signal.addEventListener(
-    'abort',
-    () => {
-      reader.removeEventListener('reading', onReading);
-      reader.removeEventListener('readingerror', onReadingError);
-    },
-    { once: true }
-  );
-
-  await reader.scan({ signal: params.signal });
+    window.addEventListener('vela:nfcPeer', handleNativeNfc);
+    params.signal.addEventListener(
+      'abort',
+      () => {
+        window.removeEventListener('vela:nfcPeer', handleNativeNfc);
+      },
+      { once: true }
+    );
+    return;
+  }
+  void params;
+  throw new Error('NFC is only available in the native Android app. Use Bluetooth or QR pairing on the web.');
 }
 
 /**
- * Writes the current Vela SFTP session pairing URL and metadata to an NFC tag or tapped peer.
+ * Starts native Android NFC pairing.
  */
 export async function writeNfcPairingPayload(payload: NfcPairingPayload): Promise<void> {
-  const win = window as unknown as { NDEFReader?: new () => WebNdefReader };
-  if (typeof win.NDEFReader !== 'function') {
-    throw new Error(
-      isCapacitorNative()
-        ? 'Web NFC tag writing is unavailable inside Android WebView. Use Bluetooth LE GATT or QR code pairing instead.'
-        : 'Web NFC writing requires Chrome on Android with NFC enabled over HTTPS.'
-    );
+  const win = window as any;
+  if (typeof win.VelaNative !== 'undefined' && typeof win.VelaNative.startNfcBeam === 'function') {
+    win.VelaNative.startNfcBeam();
+    return;
   }
-
-  const reader = new win.NDEFReader();
-  const encoder = new TextEncoder();
-  await reader.write({
-    records: [
-      { recordType: 'url', data: payload.pairUrl },
-      {
-        recordType: 'mime',
-        mediaType: VELA_NFC_MIME_TYPE,
-        data: encoder.encode(JSON.stringify(payload)),
-      },
-    ],
-  });
+  void payload;
+  throw new Error('NFC pairing is only available in the native Android app. Use Bluetooth or QR pairing on the web.');
 }
 
 /**
@@ -380,6 +272,11 @@ export async function scanBluetoothNearbyPeer(handshakePayload?: {
   | { cancelled: true }
   | { cancelled: false; device: DiscoveredDevice; gattControlSynced: boolean }
 > {
+  const win = window as any;
+  if (typeof win.VelaNative !== 'undefined' && typeof win.VelaNative.requestEnableBluetooth === 'function') {
+    win.VelaNative.requestEnableBluetooth();
+    return { cancelled: true };
+  }
   const nav = navigator as unknown as WebBluetoothNavigator;
   if (!nav.bluetooth || typeof nav.bluetooth.requestDevice !== 'function') {
     throw new Error(
@@ -391,7 +288,7 @@ export async function scanBluetoothNearbyPeer(handshakePayload?: {
 
   try {
     const btDevice = await nav.bluetooth.requestDevice({
-      acceptAllDevices: true,
+      filters: [{ services: [VELA_BLE_SERVICE_UUID] }],
       optionalServices: [VELA_BLE_SERVICE_UUID],
     });
 
@@ -465,129 +362,3 @@ export async function scanBluetoothNearbyPeer(handshakePayload?: {
     );
   }
 }
-
-export interface LanSubnetProbeOptions {
-  localIps?: string[];
-  ports?: number[];
-  timeoutMs?: number;
-  concurrency?: number;
-  signal?: AbortSignal;
-}
-
-function extractSubnetPrefixes(localIps: string[]): string[] {
-  const prefixes = new Set<string>();
-  for (const ip of localIps) {
-    const match = /^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/.exec(ip.trim());
-    if (match) {
-      prefixes.add(match[1]);
-    }
-  }
-  if (prefixes.size === 0) {
-    prefixes.add('192.168.1');
-    prefixes.add('192.168.0');
-    prefixes.add('192.168.43');
-  }
-  return [...prefixes].slice(0, 3);
-}
-
-/**
- * Fast bounded LAN subnet probe (192.168.x.1-254) for discovering Vela SFTP peers
- * on the same Wi-Fi or mobile hotspot without requiring a pre-configured relay URL.
- */
-export async function probeLanSubnetForVelaPeers(
-  options: LanSubnetProbeOptions = {}
-): Promise<DiscoveredDevice[]> {
-  if (typeof window === 'undefined' || typeof fetch !== 'function') return [];
-
-  const localIps = options.localIps ?? [];
-  const excludeSet = new Set(localIps.map((ip) => ip.trim()));
-  const prefixes = extractSubnetPrefixes(localIps);
-  const ports = options.ports?.length ? options.ports : [3000];
-  const timeoutMs = options.timeoutMs ?? 450;
-  const concurrency = Math.max(8, Math.min(48, options.concurrency ?? 32));
-
-  const targets: Array<{ ip: string; port: number }> = [];
-  for (const prefix of prefixes) {
-    for (let octet = 1; octet <= 254; octet++) {
-      const ip = `${prefix}.${octet}`;
-      if (excludeSet.has(ip)) continue;
-      for (const port of ports) {
-        targets.push({ ip, port });
-      }
-    }
-  }
-
-  const found = new Map<string, DiscoveredDevice>();
-  let cursor = 0;
-
-  const probeOne = async (ip: string, port: number): Promise<void> => {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-    const onAbort = () => controller.abort();
-    options.signal?.addEventListener('abort', onAbort, { once: true });
-    const started = performance.now();
-
-    try {
-      const res = await fetch(`http://${ip}:${port}/api/discovery/scan`, {
-        method: 'GET',
-        cache: 'no-store',
-        signal: controller.signal,
-      });
-      if (!res.ok) return;
-      const contentType = (res.headers.get('content-type') || '').toLowerCase();
-      if (!contentType.includes('application/json')) return;
-      const data = (await res.json()) as {
-        devices?: DiscoveredDevice[];
-      };
-      const rttMs = Math.max(1, Math.round(performance.now() - started));
-      if (Array.isArray(data.devices) && data.devices.length > 0) {
-        for (const dev of data.devices) {
-          if (!dev || !dev.id) continue;
-          found.set(dev.id, {
-            ...dev,
-            ipAddress: dev.ipAddress || ip,
-            rttMs: typeof dev.rttMs === 'number' ? dev.rttMs : rttMs,
-            lastSeenAt: Date.now(),
-          });
-        }
-      } else {
-        found.set(`lan-${ip}:${port}`, {
-          id: `lan-${ip}:${port}`,
-          deviceName: `Vela Peer (${ip})`,
-          role: 'desktop',
-          medium: 'wifi',
-          proximityMode: 'off',
-          proximityRadios: [],
-          linkStandard: '802.11ax',
-          linkLabel: 'LAN Subnet Probe · Wi-Fi',
-          linkSpeedMbps: 1200,
-          ipAddress: ip,
-          sftpPort: 2222,
-          compliant: true,
-          sessionCode: null,
-          fingerprint: `LAN:${ip}`,
-          lastSeenAt: Date.now(),
-          rttMs,
-        });
-      }
-    } catch {
-      // Host unreachable or timed out
-    } finally {
-      window.clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onAbort);
-    }
-  };
-
-  const workers = Array.from({ length: Math.min(concurrency, targets.length) }, async () => {
-    while (cursor < targets.length) {
-      if (options.signal?.aborted) break;
-      const idx = cursor++;
-      const target = targets[idx];
-      await probeOne(target.ip, target.port);
-    }
-  });
-
-  await Promise.all(workers);
-  return [...found.values()];
-}
-

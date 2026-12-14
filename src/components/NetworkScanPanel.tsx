@@ -104,7 +104,10 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
   const [isDraggingOverRadar, setIsDraggingOverRadar] = useState(false);
 
   const btActive = isBluetoothEnabled(proximityMode);
-  const nfcActive = isNfcEnabled(proximityMode);
+  const nfcActive = isNativePluginReady && isNfcEnabled(proximityMode);
+  const proximityModeOptions = isNativePluginReady
+    ? PROXIMITY_MODE_OPTIONS
+    : PROXIMITY_MODE_OPTIONS.filter((option) => option.id === 'bluetooth');
 
   const matchesBluetooth = (d: DiscoveredDevice) =>
     d.medium === 'bluetooth' ||
@@ -127,12 +130,14 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
       if (matchesBluetooth(d)) bluetooth++;
       if (matchesNfc(d)) nfc++;
     }
-    return { all: devices.length, wifi, ethernet, bluetooth, nfc };
-  }, [devices]);
+    const all = devices.filter((device) => isNativePluginReady || device.medium !== 'nfc').length;
+    return { all, wifi, ethernet, bluetooth, nfc };
+  }, [devices, isNativePluginReady]);
 
   const filteredDevices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return devices.filter((d) => {
+      if (!isNativePluginReady && d.medium === 'nfc') return false;
       if (mediumFilter === 'wifi' && d.medium !== 'wifi') return false;
       if (mediumFilter === 'ethernet' && d.medium !== 'ethernet') return false;
       if (mediumFilter === 'bluetooth' && !matchesBluetooth(d)) return false;
@@ -148,7 +153,7 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
       }
       return true;
     });
-  }, [devices, mediumFilter, searchQuery]);
+  }, [devices, isNativePluginReady, mediumFilter, searchQuery]);
 
   const pairedPeerIds = useMemo(
     () => new Set(session?.peers.map((p) => p.id) ?? []),
@@ -187,7 +192,8 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
                 Auto-Scan Local &amp; Nearby Devices
               </h2>
               <p className="text-xs sm:text-sm text-[var(--md-on-surface-variant)] mt-0.5">
-                Finds nearby Vela SFTP users and local endpoints across Wi-Fi, Ethernet, Bluetooth, and NFC for instant encrypted pairing.
+                Finds nearby Vela SFTP users and local endpoints across Wi-Fi, Ethernet, and Bluetooth for instant encrypted pairing.
+                {isNativePluginReady && ' Native Android also supports NFC pairing.'}
               </p>
             </div>
           </div>
@@ -361,7 +367,7 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
                   <span className="text-xs text-[var(--md-on-surface-variant)]">
                     {onDropFilesOnNearby
                       ? 'Tap a discovered peer avatar for 1-tap transfer or drop files here'
-                      : 'Tap Scan Now to probe Wi-Fi LAN & mDNS peers'}
+                      : 'Tap Scan Now to discover Wi-Fi LAN and mDNS peers'}
                   </span>
                 )}
               </div>
@@ -387,27 +393,33 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
           </div>
         )}
 
-        {/* NFC & Bluetooth Proximity Communication Controls */}
+        {/* Bluetooth Proximity Communication Controls */}
         <div className="py-4 border-b border-[var(--md-outline-variant)] space-y-3.5">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="space-y-1">
               <div className="text-xs sm:text-sm font-semibold text-[var(--md-on-surface)] flex items-center gap-2">
                 <Bluetooth className="w-4 h-4 text-[var(--md-primary)]" aria-hidden="true" />
-                <Nfc className="w-4 h-4 text-[var(--md-tertiary)]" aria-hidden="true" />
-                <span>Nearby Proximity Radio (NFC &amp; Bluetooth)</span>
+                {isNativePluginReady && (
+                  <Nfc className="w-4 h-4 text-[var(--md-tertiary)]" aria-hidden="true" />
+                )}
+                <span>
+                  Nearby Proximity Radio ({isNativePluginReady ? 'NFC & Bluetooth' : 'Bluetooth'})
+                </span>
               </div>
               <p className="text-xs text-[var(--md-on-surface-variant)]">
-                Use both NFC and Bluetooth together, or switch to Bluetooth only or NFC only to search nearby Vela SFTP users and hand off pairing.
+                {isNativePluginReady
+                  ? 'Use NFC and Bluetooth together, or switch radios to search nearby Vela SFTP users and hand off pairing.'
+                  : 'Use Bluetooth to find nearby Vela SFTP devices and hand off pairing.'}
               </p>
             </div>
 
             {/* 3-Mode Segmented Selector: NFC + Bluetooth | Bluetooth Only | NFC Only */}
             <div
               role="radiogroup"
-              aria-label="Choose NFC and Bluetooth proximity mode"
+              aria-label={`Choose ${isNativePluginReady ? 'NFC and Bluetooth' : 'Bluetooth'} proximity mode`}
               className="inline-flex flex-wrap items-center p-1 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] self-start"
             >
-              {PROXIMITY_MODE_OPTIONS.map((opt) => {
+              {proximityModeOptions.map((opt) => {
                 const active = proximityMode === opt.id;
                 return (
                   <button
@@ -516,12 +528,14 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
                 </strong>
               </span>
               <span aria-hidden="true">·</span>
-              <span>
-                Web NFC:{' '}
-                <strong className="text-[var(--md-on-surface)] font-medium">
-                  {proximityCapabilities.webNfcSupported ? 'Ready' : 'Android Chrome HTTPS'}
-                </strong>
-              </span>
+              {isNativePluginReady && (
+                <span>
+                  NFC:{' '}
+                  <strong className="text-[var(--md-on-surface)] font-medium">
+                    {proximityCapabilities.webNfcSupported ? 'Ready' : 'Unavailable'}
+                  </strong>
+                </span>
+              )}
             </div>
           </div>
 
@@ -570,15 +584,13 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
             aria-label="Filter discovered devices by connection medium"
             className="inline-flex flex-wrap items-center p-1 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] self-start"
           >
-            {(
-              [
+            {([
                 { id: 'all', label: `All (${counts.all})` },
                 { id: 'wifi', label: `Wi-Fi (${counts.wifi})` },
                 { id: 'ethernet', label: `Ethernet (${counts.ethernet})` },
                 { id: 'bluetooth', label: `Bluetooth (${counts.bluetooth})` },
-                { id: 'nfc', label: `NFC (${counts.nfc})` },
-              ] as const
-            ).map((tab) => {
+                ...(isNativePluginReady ? [{ id: 'nfc' as const, label: `NFC (${counts.nfc})` }] : []),
+              ] as const).map((tab) => {
               const active = mediumFilter === tab.id;
               return (
                 <button
@@ -622,7 +634,7 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
               No {mediumFilter === 'all' ? '' : `${mediumFilter} `}devices found matching this filter
             </p>
             <p className="text-xs sm:text-sm text-[var(--md-on-surface-variant)] mt-1 max-w-md mx-auto">
-              Open Vela SFTP on another Android phone or desktop on the same network, or use Search Bluetooth Nearby / Scan NFC Nearby above.
+              Open Vela SFTP on another device on the same network, or use Bluetooth discovery above.
             </p>
           </div>
         ) : (
@@ -804,7 +816,7 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
         <div className="mt-4 pt-4 border-t border-[var(--md-outline-variant)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <p className="text-xs text-[var(--md-on-surface-variant)] leading-relaxed">
             Want to see another phone or desktop appear live? Open this URL on any nearby device
-            over Wi-Fi 5+ or Ethernet, or discover peers via NFC and Bluetooth above.
+            connected to the same Vela server over Wi-Fi or Ethernet, or discover peers via Bluetooth.
           </p>
           <button
             type="button"

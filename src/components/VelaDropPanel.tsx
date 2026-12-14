@@ -110,6 +110,16 @@ const DISCOVERY_MODES: Array<{ id: DropDiscoveryMode; label: string; hint: strin
   { id: 'all', label: 'All Radios', hint: 'Wi-Fi + BT + NFC' },
 ];
 
+function getVisibleDropDiscoveryLabel(mode: DropDiscoveryMode, supportsNfc: boolean): string {
+  if (!supportsNfc && mode === 'all') return 'Wi-Fi + Bluetooth';
+  return getDropDiscoveryLabel(mode);
+}
+
+function getVisibleDropDiscoveryShortLabel(mode: DropDiscoveryMode, supportsNfc: boolean): string {
+  if (!supportsNfc && mode === 'all') return 'Wi-Fi + Bluetooth';
+  return getDropDiscoveryShortLabel(mode);
+}
+
 function getPeerOrbitCoords(index: number, total: number): { leftPct: number; topPct: number } {
   const safeTotal = Math.max(1, total);
   // Distribute peers cleanly around an inner or outer orbit starting at top-right (-55 deg)
@@ -249,8 +259,16 @@ export const VelaDropPanel: React.FC<VelaDropPanelProps> = ({
       activeTransfer.status === 'transferring');
 
   const bluetoothActive = isBluetoothDropIncluded(discoveryMode);
-  const nfcActive = isNfcDropIncluded(discoveryMode);
+  const supportsNfc = isNativeApp && isNativePluginReady;
+  const nfcActive = supportsNfc && isNfcDropIncluded(discoveryMode);
   const wifiActive = isWifiRadarIncluded(discoveryMode);
+  const visibleDiscoveryModes = supportsNfc
+    ? DISCOVERY_MODES
+    : DISCOVERY_MODES.filter((option) => option.id !== 'nfc+bluetooth').map((option) =>
+        option.id === 'all'
+          ? { ...option, label: 'Wi-Fi + Bluetooth', hint: 'Local network + BLE' }
+          : option
+      );
 
   const handleCopyReceiveLink = async () => {
     if (!receiveUrl) return;
@@ -420,7 +438,7 @@ export const VelaDropPanel: React.FC<VelaDropPanelProps> = ({
             <span className="font-semibold text-[var(--md-on-surface)]">
               Vela Proprietary Discovery:
             </span>{' '}
-            {getDropDiscoveryLabel(discoveryMode)}
+            {getVisibleDropDiscoveryLabel(discoveryMode, supportsNfc)}
           </div>
 
           <div
@@ -428,7 +446,7 @@ export const VelaDropPanel: React.FC<VelaDropPanelProps> = ({
             aria-label="Proprietary Vela SFTP discovery radio mode"
             className="flex flex-wrap items-center gap-1.5"
           >
-            {DISCOVERY_MODES.map((opt) => {
+            {visibleDiscoveryModes.map((opt) => {
               const active = discoveryMode === opt.id;
               return (
                 <button
@@ -579,8 +597,8 @@ export const VelaDropPanel: React.FC<VelaDropPanelProps> = ({
               </h3>
               <p className="text-xs text-[var(--md-on-surface-variant)] mt-0.5">
                 {peers.length > 0
-                  ? `${peers.length} verified Vela ${peers.length === 1 ? 'user' : 'users'} on ${getDropDiscoveryShortLabel(discoveryMode)}`
-                  : `Scanning ${getDropDiscoveryShortLabel(discoveryMode)} for verified Vela SFTP devices`}
+                  ? `${peers.length} verified Vela ${peers.length === 1 ? 'user' : 'users'} on ${getVisibleDropDiscoveryShortLabel(discoveryMode, supportsNfc)}`
+                  : `Scanning ${getVisibleDropDiscoveryShortLabel(discoveryMode, supportsNfc)} for verified Vela SFTP devices`}
               </p>
             </div>
             <span className="font-mono-tabular text-xs font-medium text-[var(--md-primary)] whitespace-nowrap">
@@ -733,7 +751,12 @@ export const VelaDropPanel: React.FC<VelaDropPanelProps> = ({
               {bluetoothActive && (
                 <button
                   type="button"
-                  onClick={onScanBluetooth}
+                  onClick={() => {
+                    if (typeof (window as any).VelaNative !== 'undefined' && typeof (window as any).VelaNative.requestEnableBluetooth === 'function') {
+                      (window as any).VelaNative.requestEnableBluetooth();
+                    }
+                    onScanBluetooth();
+                  }}
                   disabled={isScanningBluetooth}
                   className="min-h-[42px] px-3.5 py-2 rounded-full bg-[var(--md-secondary-container)] text-[var(--md-on-secondary-container)] text-xs font-medium hover:opacity-90 disabled:opacity-50 transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
@@ -745,7 +768,12 @@ export const VelaDropPanel: React.FC<VelaDropPanelProps> = ({
               {nfcActive && dropMode === 'send' && (
                 <button
                   type="button"
-                  onClick={onBeamViaNfc}
+                  onClick={() => {
+                    if (typeof (window as any).VelaNative !== 'undefined' && typeof (window as any).VelaNative.startNfcBeam === 'function') {
+                      (window as any).VelaNative.startNfcBeam();
+                    }
+                    onBeamViaNfc();
+                  }}
                   disabled={isBeamingNfc || selectedFiles.length === 0}
                   className="min-h-[42px] px-3.5 py-2 rounded-full bg-[var(--md-secondary-container)] text-[var(--md-on-secondary-container)] text-xs font-medium hover:opacity-90 disabled:opacity-45 transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
@@ -757,7 +785,12 @@ export const VelaDropPanel: React.FC<VelaDropPanelProps> = ({
               {nfcActive && dropMode === 'receive' && (
                 <button
                   type="button"
-                  onClick={onToggleNfcListen}
+                  onClick={() => {
+                    if (typeof (window as any).VelaNative !== 'undefined' && typeof (window as any).VelaNative.startNfcBeam === 'function') {
+                      (window as any).VelaNative.startNfcBeam();
+                    }
+                    onToggleNfcListen();
+                  }}
                   className={`min-h-[42px] px-3.5 py-2 rounded-full text-xs font-medium transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
                     nfcListening
                       ? 'bg-[var(--md-tertiary)] text-[var(--md-on-tertiary)]'
@@ -1092,12 +1125,13 @@ export const VelaDropPanel: React.FC<VelaDropPanelProps> = ({
                       </span>{' '}
                       · Channel{' '}
                       <span className="font-medium text-[var(--md-on-surface)]">
-                        {getDropDiscoveryLabel(discoveryMode)}
+                        {getVisibleDropDiscoveryLabel(discoveryMode, supportsNfc)}
                       </span>
                     </p>
                     <p className="text-xs text-[var(--md-on-surface-variant)] leading-relaxed">
                       Scan this QR on a second phone or laptop on the same network to join Vela Drop
-                      instantly, or tap NFC phones together.
+                      instantly.
+                      {supportsNfc && ' Native Android also supports tap-to-pair with NFC.'}
                     </p>
                   </div>
                 </div>

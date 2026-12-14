@@ -99,7 +99,7 @@ export const DesktopPairPanel: React.FC<DesktopPairPanelProps> = ({
   downloadTreeName = null,
   onPickDownloadFolder,
 }) => {
-  const nfcEnabled = isNfcEnabled(proximityMode);
+  const nfcEnabled = isNativePluginReady && isNfcEnabled(proximityMode);
   const bluetoothEnabled = isBluetoothEnabled(proximityMode);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [joinCodeInput, setJoinCodeInput] = useState('');
@@ -430,7 +430,7 @@ export const DesktopPairPanel: React.FC<DesktopPairPanelProps> = ({
               Android & Desktop SFTP Pairing
             </h2>
             <p className="text-xs sm:text-sm text-[var(--md-on-surface-variant)] mt-0.5">
-              Pair an Android device with your desktop over Wi-Fi 5+, Bluetooth, or NFC tap using ECDH P-256 key exchange. No file size limit.
+              Pair another device over Wi-Fi or Bluetooth using ECDH P-256 key exchange. No file size limit.
             </p>
           </div>
 

@@ -197,7 +197,14 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
   }, [directSftpConfig]);
 
   const btEnabled = isBluetoothEnabled(proximityMode);
-  const nfcEnabled = isNfcEnabled(proximityMode);
+  const nfcEnabled = isNativePluginReady && isNfcEnabled(proximityMode);
+  const proximityModeOptions = isNativePluginReady
+    ? [
+        { id: 'nfc+bluetooth', label: 'NFC + Bluetooth (6×)' },
+        { id: 'bluetooth', label: 'Bluetooth Only (4×)' },
+        { id: 'nfc', label: 'NFC Only (4×)' },
+      ] as const
+    : [{ id: 'bluetooth', label: 'Bluetooth Only (4×)' }] as const;
   const envDefaultServerUrl = getEnvDefaultServerUrl();
   const defaultPublicReceiverUrl = getDefaultPublicReceiverUrl();
   const resolvedHttpPort = React.useMemo(() => {
@@ -796,7 +803,12 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
                 <button
                   key={profile.id}
                   type="button"
-                  onClick={() => onSelectWifiStandard(profile.id)}
+                  onClick={() => {
+                    if (typeof (window as any).VelaNative !== 'undefined' && typeof (window as any).VelaNative.openWifiSelector === 'function') {
+                      (window as any).VelaNative.openWifiSelector();
+                    }
+                    onSelectWifiStandard(profile.id);
+                  }}
                   aria-pressed={selected}
                   className={`min-h-[68px] text-left p-3.5 rounded-2xl border transition cursor-pointer ${
                     selected
@@ -839,7 +851,7 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
         </div>
       </section>
 
-      {/* Multi-Radio Extreme-Speed Acceleration (Wi-Fi + Bluetooth + NFC) */}
+      {/* Multi-Radio Extreme-Speed Acceleration */}
       <section className="m3-surface rounded-3xl p-5 sm:p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-[var(--md-outline-variant)]">
           <div className="flex items-start gap-3.5">
@@ -848,12 +860,11 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
             </div>
             <div>
               <h2 className="text-base sm:text-lg font-semibold text-[var(--md-on-surface)] tracking-tight">
-                Multi-Radio Turbo Acceleration (Wi-Fi + Bluetooth + NFC)
+                Multi-Radio Turbo Acceleration (Wi-Fi + Bluetooth{isNativePluginReady ? ' + NFC' : ''})
               </h2>
               <p className="text-xs sm:text-sm text-[var(--md-on-surface-variant)] mt-0.5 leading-relaxed">
                 Combines parallel Wi-Fi 5+ encrypted data lanes with Bluetooth out-of-band Vela SFTP
-                control signaling and NFC instant handshake to eliminate round-trip stalls and
-                maximize local transfer throughput.
+                control signaling{isNativePluginReady ? ' and NFC instant handshake' : ''} to maximize local transfer throughput.
               </p>
             </div>
           </div>
@@ -899,16 +910,10 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
 
           <div
             role="radiogroup"
-            aria-label="Vela SFTP Bluetooth and NFC communication mode"
+            aria-label={`Vela SFTP ${isNativePluginReady ? 'Bluetooth and NFC' : 'Bluetooth'} communication mode`}
             className="inline-flex flex-wrap items-center p-1 rounded-2xl bg-[var(--md-surface-container-low)] border border-[var(--md-outline-variant)] self-start"
           >
-            {(
-              [
-                { id: 'nfc+bluetooth', label: 'NFC + Bluetooth (6×)' },
-                { id: 'bluetooth', label: 'Bluetooth Only (4×)' },
-                { id: 'nfc', label: 'NFC Only (4×)' },
-              ] as const
-            ).map((opt) => {
+            {proximityModeOptions.map((opt) => {
               const active = proximityMode === opt.id;
               return (
                 <button
@@ -931,7 +936,7 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
         </div>
 
         {/* 3-Radio Hardware Role Breakdown */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-3 border-t border-[var(--md-outline-variant)]">
+        <div className={`grid grid-cols-1 ${isNativePluginReady ? 'md:grid-cols-3' : 'md:grid-cols-2'} gap-4 pt-3 border-t border-[var(--md-outline-variant)]`}>
           <div className="space-y-1">
             <div className="text-xs font-semibold text-[var(--md-on-surface)] inline-flex items-center gap-1.5">
               <Wifi className="w-4 h-4 text-[var(--md-primary)]" aria-hidden="true" />
@@ -953,24 +958,26 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
               Bluetooth LE Control Plane
             </div>
             <p className="text-xs text-[var(--md-on-surface-variant)] leading-relaxed">
-              {fusionProfile.bluetoothRole || 'Disabled in NFC-only mode'}
+              {fusionProfile.bluetoothRole || 'Bluetooth is disabled'}
             </p>
           </div>
 
-          <div className="space-y-1">
-            <div className="text-xs font-semibold text-[var(--md-on-surface)] inline-flex items-center gap-1.5">
-              <Nfc
-                className={`w-4 h-4 ${
-                  nfcEnabled ? 'text-[var(--md-tertiary)]' : 'text-[var(--md-on-surface-variant)]'
-                }`}
-                aria-hidden="true"
-              />
-              NFC Tap Handshake Plane
+          {isNativePluginReady && (
+            <div className="space-y-1">
+              <div className="text-xs font-semibold text-[var(--md-on-surface)] inline-flex items-center gap-1.5">
+                <Nfc
+                  className={`w-4 h-4 ${
+                    nfcEnabled ? 'text-[var(--md-tertiary)]' : 'text-[var(--md-on-surface-variant)]'
+                  }`}
+                  aria-hidden="true"
+                />
+                NFC Tap Handshake Plane
+              </div>
+              <p className="text-xs text-[var(--md-on-surface-variant)] leading-relaxed">
+                {fusionProfile.nfcRole || 'Disabled in Bluetooth-only mode'}
+              </p>
             </div>
-            <p className="text-xs text-[var(--md-on-surface-variant)] leading-relaxed">
-              {fusionProfile.nfcRole || 'Disabled in Bluetooth-only mode'}
-            </p>
-          </div>
+          )}
         </div>
 
         {/* Direct Bluetooth & NFC Communication Actions */}
@@ -978,7 +985,12 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
           {btEnabled && (
             <button
               type="button"
-              onClick={onScanBluetooth}
+              onClick={() => {
+                if (typeof (window as any).VelaNative !== 'undefined' && typeof (window as any).VelaNative.requestEnableBluetooth === 'function') {
+                  (window as any).VelaNative.requestEnableBluetooth();
+                }
+                onScanBluetooth();
+              }}
               disabled={isScanningBluetooth}
               className="min-h-[42px] px-4 py-2 rounded-full bg-[var(--md-secondary-container)] text-[var(--md-on-secondary-container)] text-xs font-medium hover:opacity-90 disabled:opacity-45 transition inline-flex items-center gap-1.5 cursor-pointer"
             >
@@ -990,7 +1002,12 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
             <>
               <button
                 type="button"
-                onClick={onToggleNfcListen}
+                onClick={() => {
+                  if (typeof (window as any).VelaNative !== 'undefined' && typeof (window as any).VelaNative.startNfcBeam === 'function') {
+                    (window as any).VelaNative.startNfcBeam();
+                  }
+                  onToggleNfcListen();
+                }}
                 className={`min-h-[42px] px-4 py-2 rounded-full text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer ${
                   nfcListening
                     ? 'bg-[var(--md-tertiary-container)] text-[var(--md-on-tertiary-container)]'
@@ -1002,7 +1019,12 @@ export const SecurityRadioPanel: React.FC<SecurityRadioPanelProps> = ({
               </button>
               <button
                 type="button"
-                onClick={onWriteNfcTag}
+                onClick={() => {
+                  if (typeof (window as any).VelaNative !== 'undefined' && typeof (window as any).VelaNative.startNfcBeam === 'function') {
+                    (window as any).VelaNative.startNfcBeam();
+                  }
+                  onWriteNfcTag();
+                }}
                 disabled={isWritingNfc}
                 className="min-h-[42px] px-4 py-2 rounded-full border border-[var(--md-outline-variant)] text-xs font-medium text-[var(--md-on-surface)] hover:bg-[var(--md-surface-container-low)] disabled:opacity-45 transition inline-flex items-center gap-1.5 cursor-pointer"
               >

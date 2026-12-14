@@ -24,7 +24,13 @@ npm run build
 npx cap sync android
 ```
 
-Open the `android` directory in Android Studio to install or build the app. Native SFTP, Android Wi-Fi inspection, background transfers, and native BLE/NFC integrations are Android-specific; browser availability for BLE, NFC, file saving, and local network access varies by browser and permissions.
+Open the `android` directory in Android Studio to install or build the app. Native SFTP, Android Wi-Fi inspection, background transfers, and native BLE/NFC integrations are Android-specific. The web app supports user-initiated Bluetooth LE discovery in compatible browsers over HTTPS; NFC is native-Android only.
+
+### Discover devices on the same local network
+
+Run the Vela server on a device connected to the LAN, then open Vela SFTP on each device using that server's LAN address (for example, `http://192.168.1.20:3000`). The server listens on all network interfaces, and clients using the same server announce their presence for automatic local discovery. Allow the server port through the host firewall and keep devices on a trusted network. GitHub Pages is static HTTPS hosting and cannot directly browse arbitrary LAN devices; serve the app from the local Vela server for reliable LAN discovery.
+
+Web Bluetooth scanning requires a user gesture and a secure browser context. The browser only offers nearby devices advertising Vela's BLE service; it does not continuously scan in the background.
 
 ## Transfer modes and data flow
 

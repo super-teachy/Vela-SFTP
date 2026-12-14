@@ -1,10 +1,8 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { App as CapApp } from '@capacitor/app';
-import { Capacitor } from '@capacitor/core';
-import { StatusBar, Style } from '@capacitor/status-bar';
 import {
   Activity,
   Cable,
+  Camera,
   Check,
   Download,
   FolderUp,
@@ -13,6 +11,7 @@ import {
   ListOrdered,
   Moon,
   Plus,
+  QrCode,
   Radar,
   Send,
   Server,
@@ -26,6 +25,8 @@ import {
 } from 'lucide-react';
 import type { CreateGlobalShareOptions } from './components/GlobalSharePanel';
 import { ThemeSwitcher } from './components/ThemeSwitcher';
+import { QrScannerModal } from './components/QrScannerModal';
+import { PairingQrModal } from './components/PairingQrModal';
 import { WifiGateBanner } from './components/WifiGateBanner';
 import { formatBytes } from './lib/format';
 import { useDirectIpLookup } from './hooks/useDirectIpLookup';
@@ -45,7 +46,6 @@ import {
   scanBluetoothNearbyPeer,
   startNfcPeerListener,
   writeNfcPairingPayload,
-  probeLanSubnetForVelaPeers,
 } from './lib/proximityRadio';
 import {
   STANDARD_PBKDF2_ITERATIONS,
@@ -219,6 +219,9 @@ function getInitialSpeedUnit(): SpeedUnit {
 }
 
 function getInitialProximityMode(): ProximityMode {
+  const nativeNfcAvailable = isVelaNativeAvailable();
+  if (!nativeNfcAvailable) return 'bluetooth';
+
   try {
     const saved = localStorage.getItem(PROXIMITY_MODE_STORAGE_KEY);
     if (saved === 'nfc+bluetooth' || saved === 'bluetooth' || saved === 'nfc') {
@@ -253,7 +256,7 @@ function getInitialDirectSftpConfig(): DirectSftpConfig {
         password: '',
         remoteDir:
           typeof parsed.remoteDir === 'string' && parsed.remoteDir ? parsed.remoteDir : '/VelaDrops',
-        strictWifi5Plus: parsed.strictWifi5Plus !== false,
+        strictWifi5Plus: Boolean(parsed.strictWifi5Plus),
       };
     }
   } catch {
@@ -266,16 +269,18 @@ function getInitialDirectSftpConfig(): DirectSftpConfig {
     username: 'vela',
     password: '',
     remoteDir: '/VelaDrops',
-    strictWifi5Plus: true,
+    strictWifi5Plus: false,
   };
 }
 
 function getInitialDropDiscoveryMode(): DropDiscoveryMode {
   try {
     const saved = localStorage.getItem(DROP_DISCOVERY_STORAGE_KEY);
-    if (saved === 'nfc+bluetooth' || saved === 'bluetooth' || saved === 'wifi' || saved === 'all') {
+    if (saved === 'bluetooth' || saved === 'wifi' || saved === 'all') {
       return saved;
     }
+    if (isVelaNativeAvailable() && saved === 'nfc+bluetooth') return saved;
+    if (!isVelaNativeAvailable() && saved === 'nfc+bluetooth') return 'bluetooth';
     return 'all';
   } catch {
     return 'all';
@@ -329,7 +334,6 @@ export default function App() {
   const [nsdPeers, setNsdPeers] = useState<NsdPeer[]>([]);
   const [proximityDevices, setProximityDevices] = useState<DiscoveredDevice[]>([]);
   const nsdDiscoveryActiveRef = useRef(false);
-  const lastLanProbeAtRef = useRef<number>(0);
   const [networkInterfaces, setNetworkInterfaces] = useState<NetworkInterfaceSummary[]>([]);
   const [autoScanEnabled, setAutoScanEnabled] = useState(true);
   const [isScanningNetwork, setIsScanningNetwork] = useState(false);
@@ -447,6 +451,9 @@ export default function App() {
   );
   const isNativeApp = useMemo(() => isCapacitorNative(), []);
   const isNativePluginReady = useMemo(() => isVelaNativeAvailable(), []);
+
+  const [showQrScanner, setShowQrScanner] = useState(false);
+  const [showPairingQr, setShowPairingQr] = useState(false);
   const [serverReachable, setServerReachable] = useState<boolean | null>(null);
   const [nativeWifiLink, setNativeWifiLink] = useState<WifiLinkInfo | null>(null);
   const {
@@ -544,12 +551,6 @@ export default function App() {
     }
     if (isCapacitorNative()) {
       root.dataset.native = 'true';
-    }
-    if (Capacitor.isNativePlatform()) {
-      void StatusBar.setOverlaysWebView({ overlay: false }).catch(() => {});
-      void StatusBar.setStyle({
-        style: theme === 'dark' ? Style.Dark : Style.Light,
-      }).catch(() => {});
     }
   }, [theme]);
 
@@ -2733,7 +2734,6 @@ export default function App() {
   const scanNetwork = useCallback(
     async (manual = false) => {
       const hasRelay = hasConfiguredServerUrl();
-      let detectedLocalIp = nativeWifiLink?.localIp || '';
       if (isVelaNativeAvailable()) {
         if (manual) {
           setIsScanningNetwork(true);
@@ -2745,7 +2745,6 @@ export default function App() {
             setWifiStandardId(linkCheck.standardId);
             const ip = linkCheck.info.localIp;
             if (ip) {
-              detectedLocalIp = ip;
               const octets = ip.split('.');
               const subnet = octets.length === 4 ? `${octets[0]}.${octets[1]}.${octets[2]}.0/24` : `${ip}/24`;
               setNetworkInterfaces([
@@ -2793,24 +2792,6 @@ export default function App() {
             setIsScanningNetwork(false);
           }
         }
-      }
-
-      const now = Date.now();
-      if (manual || now - lastLanProbeAtRef.current >= 30_000) {
-        lastLanProbeAtRef.current = now;
-        const localIps = detectedLocalIp ? [detectedLocalIp] : [];
-        void probeLanSubnetForVelaPeers({ localIps }).then((lanPeers) => {
-          if (lanPeers.length === 0) return;
-          setDiscoveredDevices((prev) => {
-            const merged = new Map<string, DiscoveredDevice>();
-            for (const d of prev) merged.set(d.id, d);
-            for (const d of lanPeers) {
-              if (d.id !== selfDeviceIdRef.current) merged.set(d.id, d);
-            }
-            return [...merged.values()];
-          });
-          setLastScannedAt(Date.now());
-        });
       }
 
       if (isCapacitorNative() && !hasRelay) {
@@ -2873,13 +2854,15 @@ export default function App() {
 
   const handleChangeProximityMode = useCallback(
     (nextMode: ProximityMode) => {
-      setProximityMode(nextMode);
-      if (!isNfcEnabled(nextMode) && nfcAbortRef.current) {
+      const supportedMode =
+        !isVelaNativeAvailable() && isNfcEnabled(nextMode) ? 'bluetooth' : nextMode;
+      setProximityMode(supportedMode);
+      if (!isNfcEnabled(supportedMode) && nfcAbortRef.current) {
         nfcAbortRef.current.abort();
         nfcAbortRef.current = null;
         setNfcListening(false);
       }
-      const label = getProximityModeLabel(nextMode);
+      const label = getProximityModeLabel(supportedMode);
       setProximityStatusMessage(`Proximity radio set to ${label}.`);
       showToast(`Proximity discovery mode: ${label}`);
     },
@@ -3094,6 +3077,11 @@ export default function App() {
 
   // Real Web NFC (NDEFReader) tap listener
   const handleToggleNfcListen = useCallback(async () => {
+    if (!isVelaNativeAvailable()) {
+      showToast('NFC is only available in the native Android app. Use Bluetooth or QR pairing on the web.');
+      return;
+    }
+
     if (nfcListening) {
       nfcAbortRef.current?.abort();
       nfcAbortRef.current = null;
@@ -3140,6 +3128,11 @@ export default function App() {
 
   // Real Web NFC (NDEFReader) pairing writer
   const handleWriteNfcTag = useCallback(async () => {
+    if (!isVelaNativeAvailable()) {
+      showToast('NFC pairing is only available in the native Android app. Use Bluetooth or QR pairing on the web.');
+      return;
+    }
+
     const activeSession = sessionRef.current;
     if (!activeSession) {
       showToast('Create an active SFTP session before broadcasting via NFC.');
@@ -4469,6 +4462,11 @@ export default function App() {
 
   // Real Web NFC Tap-to-Beam for Vela Drop staged files (supports single file & multi-file batches)
   const handleBeamViaNfcDrop = useCallback(async () => {
+    if (!isVelaNativeAvailable()) {
+      showToast('NFC sharing is only available in the native Android app. Use Bluetooth or Wi-Fi on the web.');
+      return;
+    }
+
     if (dropSelectedFiles.length === 0) {
       showToast('Add files first before beaming over NFC.');
       return;
@@ -4775,35 +4773,7 @@ export default function App() {
     }
   }, [allDiscoveredDevices, handlePickNativeOrWeb, queue, showToast, visibleDropPeers.length]);
 
-  // Android / Capacitor hardware back button support via @capacitor/app
-  useEffect(() => {
-    if (!Capacitor.isNativePlatform()) return;
 
-    let handle: { remove: () => Promise<void> } | null = null;
-    void CapApp.addListener('backButton', () => {
-      if (previewShareModal) {
-        setPreviewShareModal(null);
-        return;
-      }
-      if (activeShareView) {
-        handleExitShareView();
-        return;
-      }
-      if (activeNav !== 'transfer') {
-        setActiveNav('transfer');
-        return;
-      }
-      void CapApp.exitApp();
-    })
-      .then((listener) => {
-        handle = listener;
-      })
-      .catch(() => {});
-
-    return () => {
-      void handle?.remove().catch(() => {});
-    };
-  }, [activeNav, activeShareView, handleExitShareView, previewShareModal]);
 
   const pendingQueueCount = queue.filter((i) => i.status !== 'completed').length;
   const reachableOtherCount = allDiscoveredDevices.filter(
@@ -5034,14 +5004,16 @@ export default function App() {
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Top App Bar — clean, uncluttered 3-zone header with safe-area top inset */}
+        {/* Opaque Top Safe-Area Shield */}
+        <div
+          aria-hidden="true"
+          className="fixed top-0 left-0 right-0 z-50 pointer-events-none bg-[var(--md-surface)]"
+          style={{ height: 'max(env(safe-area-inset-top, 0px), 32px)' }}
+        />
+
+        {/* Top App Bar — clean, uncluttered 3-zone header */}
         <header
-          className="sticky top-0 z-30 pt-8 lg:pt-0 pt-safe bg-[var(--md-surface)]/85 backdrop-blur-md border-b border-[var(--md-outline-variant)]"
-          style={
-            isNativeApp
-              ? { paddingTop: 'max(env(safe-area-inset-top, 0px), 2rem)' }
-              : undefined
-          }
+          className="sticky top-[max(env(safe-area-inset-top,0px),32px)] z-30 bg-[var(--md-surface)] backdrop-blur-md border-b border-[var(--md-outline-variant)]"
         >
           <div className="h-14 sm:h-16 px-3.5 sm:px-8 flex items-center justify-between gap-2 sm:gap-4">
             <div className="flex items-center gap-1.5 sm:gap-2.5 flex-1 min-w-0 overflow-hidden">
@@ -5065,6 +5037,26 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowQrScanner(true)}
+                title="Scan Peer QR Code"
+                className="min-h-[40px] px-3 py-1.5 rounded-full border border-[var(--md-outline-variant)] text-xs font-semibold text-[var(--md-on-surface)] hover:bg-[var(--md-surface-container-low)] transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Camera className="w-4 h-4 text-[var(--md-primary)] shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Scan QR</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowPairingQr(true)}
+                title="Show Pairing QR Code"
+                className="min-h-[40px] px-3 py-1.5 rounded-full border border-[var(--md-outline-variant)] text-xs font-semibold text-[var(--md-on-surface)] hover:bg-[var(--md-surface-container-low)] transition inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <QrCode className="w-4 h-4 text-[var(--md-tertiary)] shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Pair QR</span>
+              </button>
+
               <ThemeSwitcher
                 theme={theme}
                 seed={seed}
@@ -5193,7 +5185,9 @@ export default function App() {
                     <div className="text-xs text-[var(--md-on-surface-variant)] mt-0.5 truncate">
                       {visibleDropPeers.length > 0
                         ? `${visibleDropPeers.length} Vela peer${visibleDropPeers.length > 1 ? 's' : ''} online`
-                        : 'Beam via NFC, BT & Wi-Fi'}
+                        : isNativePluginReady
+                          ? 'Beam via NFC, BT & Wi-Fi'
+                          : 'Beam via Bluetooth & Wi-Fi'}
                     </div>
                   </div>
                 </button>
@@ -5239,6 +5233,7 @@ export default function App() {
                   wifiProfile={wifiProfile}
                   fusionProfile={fusionProfile}
                   proximityMode={proximityMode}
+                  isNativePluginReady={isNativePluginReady}
                   speedUnit={speedUnit}
                   hasDownloadableFiles={hasDownloadableFiles}
                   hasTransferDestination={hasTransferDestinationRef.current}
@@ -5830,7 +5825,7 @@ export default function App() {
       {/* Mobile Fixed Material 3 Bottom Navigation Bar (< 1024px) */}
       <nav
         aria-label="Mobile navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--md-surface-container-low)]/95 backdrop-blur-md border-t border-[var(--md-outline-variant)] pb-safe"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[var(--md-surface-container-low)]/95 backdrop-blur-md border-t border-[var(--md-outline-variant)] pb-[env(safe-area-inset-bottom,16px)]"
       >
         <div className="grid grid-cols-5 h-16 max-w-lg mx-auto">
           {navItems.map((item) => {
@@ -5865,6 +5860,25 @@ export default function App() {
           })}
         </div>
       </nav>
+
+      {/* QR Code Viewfinder & Pairing Modals */}
+      <QrScannerModal
+        isOpen={showQrScanner}
+        onClose={() => setShowQrScanner(false)}
+        onScanResult={(decodedText) => {
+          void handleOpenShareLinkOrCode(decodedText);
+        }}
+      />
+
+      <PairingQrModal
+        isOpen={showPairingQr}
+        onClose={() => setShowPairingQr(false)}
+        deviceName={deviceName}
+        velaTag={selfVelaTag}
+        ipAddress={directIpSnapshot.lanIpv4 || nativeWifiLink?.localIp || '192.168.1.50'}
+        sftpPort={localSftpServer?.port || directSftpConfig.port || 2222}
+        shareId=""
+      />
     </div>
   );
 }

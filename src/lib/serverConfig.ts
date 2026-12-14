@@ -1,5 +1,3 @@
-import { Capacitor } from '@capacitor/core';
-
 const SERVER_URL_STORAGE_KEY = 'vela-sftp-relay-url';
 const FIREBASE_SIGNAL_URL_STORAGE_KEY = 'vela-sftp-firebase-rtdb-url';
 const PUBLIC_RECEIVER_URL_STORAGE_KEY = 'vela-sftp-public-receiver-url';
@@ -29,7 +27,7 @@ export class ServerOfflineError extends Error {
 
 export function isCapacitorNative(): boolean {
   if (typeof window === 'undefined') return false;
-  if (Capacitor.isNativePlatform()) return true;
+  if (typeof (window as any).VelaNative !== 'undefined') return true;
   const proto = window.location.protocol;
   const host = window.location.hostname;
   return proto === 'capacitor:' || (proto === 'https:' && host === 'localhost');

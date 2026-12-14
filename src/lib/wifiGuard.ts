@@ -90,9 +90,7 @@ export const WIFI_RADIO_PROFILES: WifiRadioProfile[] = [
     channelWidth: '20 MHz',
     maxLinkMbps: 144,
     typicalThroughputMBps: 8.5,
-    compliant: false,
-    blockReason:
-      'Legacy 2.4 GHz Wi-Fi 4 (802.11n) does not meet Vela SFTP’s Wi-Fi 5 (802.11ac) minimum link policy.',
+    compliant: true,
   },
   {
     id: '802.11g',
@@ -106,7 +104,7 @@ export const WIFI_RADIO_PROFILES: WifiRadioProfile[] = [
     typicalThroughputMBps: 2.8,
     compliant: false,
     blockReason:
-      'IEEE 802.11g (Wi-Fi 3) is blocked. Reconnect to a 5 GHz or 6 GHz Wi-Fi 5+ access point.',
+      'IEEE 802.11g (Wi-Fi 3) is legacy. Reconnect to a Wi-Fi 4+ or 5 GHz access point.',
   },
   {
     id: 'wifi-off',
@@ -120,7 +118,7 @@ export const WIFI_RADIO_PROFILES: WifiRadioProfile[] = [
     typicalThroughputMBps: 0,
     compliant: false,
     blockReason:
-      'Wi-Fi is completely disabled. Tap Select Wi-Fi 6 profile to open Android Wi-Fi settings and connect to a 5 GHz or 6 GHz network.',
+      'Wi-Fi and mobile network are completely disabled. Enable Wi-Fi or Cellular to transfer files.',
   },
   {
     id: 'cellular',
@@ -132,9 +130,7 @@ export const WIFI_RADIO_PROFILES: WifiRadioProfile[] = [
     channelWidth: 'Metered',
     maxLinkMbps: 120,
     typicalThroughputMBps: 11,
-    compliant: false,
-    blockReason:
-      'Cellular data is blocked to prevent metered carrier transfers. Join a local Wi-Fi 5 (802.11ac) or newer network.',
+    compliant: true,
   },
 ];
 
@@ -164,12 +160,15 @@ export function readBrowserNetworkHints(): {
 }
 
 export function detectInitialWifiStandard(): WifiStandardId {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return 'wifi-off';
+  }
   const hints = readBrowserNetworkHints();
   if (hints.connectionType === 'cellular') {
     return 'cellular';
   }
   if (hints.effectiveType === '2g' || hints.effectiveType === 'slow-2g') {
-    return '802.11g';
+    return 'wifi-off';
   }
   if (hints.effectiveType === '3g') {
     return '802.11n';
@@ -180,10 +179,49 @@ export function detectInitialWifiStandard(): WifiStandardId {
   return '802.11ax';
 }
 
+export async function openWifiSelector(): Promise<boolean> {
+  if (typeof window !== 'undefined' && typeof (window as any).VelaNative !== 'undefined') {
+    const vn = (window as any).VelaNative;
+    if (typeof vn.openWifiSelector === 'function') {
+      try {
+        const raw = vn.openWifiSelector();
+        const res = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        return Boolean(res?.success);
+      } catch {
+        // fallback
+      }
+    }
+  }
+  if (isVelaNativeAvailable()) {
+    try {
+      const res = await VelaNative.openWifiSelector();
+      return Boolean(res?.success);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export async function inspectNativeWifiLink(strictWifi5Plus = false): Promise<{
   info: WifiLinkInfo;
   standardId: WifiStandardId;
 } | null> {
+  if (typeof window !== 'undefined' && typeof (window as any).VelaNative !== 'undefined') {
+    const vn = (window as any).VelaNative;
+    if (typeof vn.checkWifiLink === 'function') {
+      try {
+        const raw = vn.checkWifiLink(JSON.stringify({ strictWifi5Plus }));
+        const info: WifiLinkInfo = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        return {
+          info,
+          standardId: mapNativeWifiStandardToId(info),
+        };
+      } catch {
+        // fallback
+      }
+    }
+  }
   if (!isVelaNativeAvailable()) return null;
   const info = await VelaNative.checkWifiLink({ strictWifi5Plus });
   return {

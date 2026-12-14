@@ -44,6 +44,11 @@ test('contacts public IP providers only when explicitly enabled', async () => {
       requests.filter((url) => url.includes('ipify.org')).sort(),
       ['https://api.ipify.org?format=json', 'https://api6.ipify.org?format=json'].sort()
     );
+
+    requests.length = 0;
+    fakeWindow.location.hostname = 'super-teachy.github.io';
+    await detectDirectIpSnapshot({});
+    assert.equal(requests.some((url) => url.includes('/api/discovery/scan')), false);
   } finally {
     globalThis.fetch = originalFetch;
     if (originalWindow) {

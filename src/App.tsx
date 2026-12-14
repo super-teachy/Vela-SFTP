@@ -680,7 +680,10 @@ export default function App() {
         setPairingError('Wi-Fi 5 (IEEE 802.11ac) or newer is required to open an SFTP session.');
         return null;
       }
-      if (isCapacitorNative() && !hasConfiguredServerUrl()) {
+      if (
+        (isCapacitorNative() && !hasConfiguredServerUrl()) ||
+        isGitHubPagesStaticHostWithoutServer()
+      ) {
         setServerReachable(false);
         setPairingError(SERVER_OFFLINE_MESSAGE);
         return null;
@@ -759,7 +762,10 @@ export default function App() {
         setPairingError('Switch to Wi-Fi 5 (802.11ac) or newer before pairing.');
         return;
       }
-      if (isCapacitorNative() && !hasConfiguredServerUrl()) {
+      if (
+        (isCapacitorNative() && !hasConfiguredServerUrl()) ||
+        isGitHubPagesStaticHostWithoutServer()
+      ) {
         setPairingError(SERVER_OFFLINE_MESSAGE);
         return;
       }

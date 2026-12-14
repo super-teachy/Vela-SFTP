@@ -4,6 +4,7 @@ import {
   apiUrl,
   hasConfiguredServerUrl,
   isCapacitorNative,
+  isGitHubPagesStaticHostWithoutServer,
   parseJsonResponseSafe,
 } from './serverConfig';
 
@@ -264,7 +265,11 @@ export async function detectDirectIpSnapshot(options?: {
     }
   }
 
-  if (!lanIpv4 && (!isCapacitorNative() || hasConfiguredServerUrl())) {
+  if (
+    !lanIpv4 &&
+    !isGitHubPagesStaticHostWithoutServer() &&
+    (!isCapacitorNative() || hasConfiguredServerUrl())
+  ) {
     try {
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), 2200);

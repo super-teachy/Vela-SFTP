@@ -130,12 +130,25 @@ export const WIFI_RADIO_PROFILES: WifiRadioProfile[] = [
     channelWidth: 'Metered',
     maxLinkMbps: 120,
     typicalThroughputMBps: 11,
-    compliant: true,
+    compliant: false,
+    blockReason: 'Cellular connections do not meet the Wi-Fi 5+ or Ethernet transfer requirement.',
   },
 ];
 
 export function getWifiProfile(id: WifiStandardId): WifiRadioProfile {
   return WIFI_RADIO_PROFILES.find((p) => p.id === id) ?? WIFI_RADIO_PROFILES[4];
+}
+
+export interface BrowserNetworkHints {
+  effectiveType: string;
+  downlinkMbps: number | null;
+  connectionType: string;
+}
+
+export function inferBrowserWifiStandard(hints: BrowserNetworkHints): WifiStandardId {
+  if (hints.connectionType === 'cellular') return 'cellular';
+  if (hints.connectionType === 'ethernet') return 'ethernet-1g';
+  return '802.11ax';
 }
 
 interface NetworkInfoLike {
@@ -145,11 +158,7 @@ interface NetworkInfoLike {
   type?: string;
 }
 
-export function readBrowserNetworkHints(): {
-  effectiveType: string;
-  downlinkMbps: number | null;
-  connectionType: string;
-} {
+export function readBrowserNetworkHints(): BrowserNetworkHints {
   const nav = navigator as Navigator & { connection?: NetworkInfoLike };
   const conn = nav.connection;
   return {
@@ -160,23 +169,8 @@ export function readBrowserNetworkHints(): {
 }
 
 export function detectInitialWifiStandard(): WifiStandardId {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    return 'wifi-off';
-  }
   const hints = readBrowserNetworkHints();
-  if (hints.connectionType === 'cellular') {
-    return 'cellular';
-  }
-  if (hints.effectiveType === '2g' || hints.effectiveType === 'slow-2g') {
-    return 'wifi-off';
-  }
-  if (hints.effectiveType === '3g') {
-    return '802.11n';
-  }
-  if (hints.downlinkMbps !== null && hints.downlinkMbps < 5) {
-    return '802.11ac';
-  }
-  return '802.11ax';
+  return inferBrowserWifiStandard(hints);
 }
 
 export async function openWifiSelector(): Promise<boolean> {

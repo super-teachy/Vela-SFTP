@@ -1,5 +1,7 @@
 {
   "name": "vela-sftp",
+  "description": "Encrypted local-network and peer-to-peer file transfer",
+  "author": "Super Teachy",
   "private": true,
   "version": "1.0.0",
   "type": "module",
@@ -7,10 +9,16 @@
     "node": ">=22.12.0"
   },
   "homepage": "https://super-teachy.github.io/Vela-SFTP",
+  "main": "desktop/main.cjs",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node --experimental-strip-types server.ts",
     "build": "vite build",
+    "desktop:bundle": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=desktop-dist/server.mjs",
+    "desktop:build": "npm run build && npm run desktop:bundle",
+    "desktop:dev": "npm run desktop:build && electron .",
+    "desktop:pack": "npm run desktop:build && electron-builder --dir",
+    "desktop:dist": "npm run desktop:build && electron-builder",
     "predeploy": "npm run build",
     "deploy": "gh-pages -d dist --add",
     "clean": "rm -rf dist server.js",
@@ -42,10 +50,33 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
     "esbuild": "^0.28.0",
     "gh-pages": "^6.3.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"
+  },
+  "build": {
+    "appId": "com.superteachy.velasftp",
+    "productName": "Vela SFTP",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "desktop/main.cjs",
+      "desktop/preload.cjs",
+      "desktop-dist/server.mjs",
+      "package.json"
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
   }
 }

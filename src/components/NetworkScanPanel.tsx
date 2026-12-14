@@ -33,6 +33,14 @@ import type {
   SftpSessionState,
 } from '../types/transfer';
 
+declare global {
+  interface Window {
+    velaDesktop?: {
+      getNetworkUrl(): Promise<string>;
+    };
+  }
+}
+
 type MediumFilter = 'all' | 'wifi' | 'ethernet' | 'bluetooth' | 'nfc';
 
 interface NetworkScanPanelProps {
@@ -168,7 +176,8 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
 
   const handleCopyLanUrl = async () => {
     try {
-      await navigator.clipboard.writeText(shareBaseUrl());
+      const networkUrl = await window.velaDesktop?.getNetworkUrl();
+      await navigator.clipboard.writeText(networkUrl || shareBaseUrl());
       setCopiedUrl(true);
       window.setTimeout(() => setCopiedUrl(false), 1800);
     } catch {

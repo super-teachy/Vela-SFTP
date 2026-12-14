@@ -26,6 +26,19 @@ npx cap sync android
 
 Open the `android` directory in Android Studio to install or build the app. Native SFTP, Android Wi-Fi inspection, background transfers, and native BLE/NFC integrations are Android-specific. The web app supports user-initiated Bluetooth LE discovery in compatible browsers over HTTPS; NFC is native-Android only.
 
+### Windows desktop app
+
+The Electron desktop app starts its own local Vela API/WebSocket service and opens the existing interface in a secure desktop window. It also provides a Bluetooth device chooser for user-initiated scans.
+
+```powershell
+npm install
+npm run desktop:dev
+```
+
+To create a Windows installer, run `npm run desktop:dist`. The installer is written to `release/`. Before distributing it, test installation, Windows Firewall prompts, Bluetooth permissions, and transfers between two real PCs on the same trusted network.
+
+On the desktop app's Nearby screen, **Copy Network URL** copies this PC's LAN address so another Vela client can connect to it. Windows Firewall must allow Vela on trusted private networks.
+
 ### Discover devices on the same local network
 
 Run the Vela server on a device connected to the LAN, then open Vela SFTP on each device using that server's LAN address (for example, `http://192.168.1.20:3000`). The server listens on all network interfaces, and clients using the same server announce their presence for automatic local discovery. Allow the server port through the host firewall and keep devices on a trusted network. GitHub Pages is static HTTPS hosting and cannot directly browse arbitrary LAN devices; serve the app from the local Vela server for reliable LAN discovery.

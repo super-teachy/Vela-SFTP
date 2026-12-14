@@ -20,6 +20,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const WEB_DIST_DIR = process.env.VELA_WEB_DIST_DIR || path.resolve(__dirname, 'dist');
 
 // Wi-Fi 5 (IEEE 802.11ac) or newer wireless standards + wired Ethernet for desktop endpoints
 const ALLOWED_WIFI_STANDARDS = new Set(['ethernet', '802.11ac', '802.11ax', '802.11be']);
@@ -1910,10 +1911,9 @@ async function startServer(): Promise<void> {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(express.static(WEB_DIST_DIR));
     app.get('*', (_req, res) => {
-      const indexHtml = path.join(distDir, 'index.html');
+      const indexHtml = path.join(WEB_DIST_DIR, 'index.html');
       if (fs.existsSync(indexHtml)) {
         res.sendFile(indexHtml);
       } else {
@@ -2560,7 +2560,9 @@ async function startServer(): Promise<void> {
   });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Vela SFTP server listening on http://0.0.0.0:${PORT}`);
+    const address = httpServer.address();
+    const actualPort = address && typeof address !== 'string' ? address.port : PORT;
+    console.log(`Vela SFTP server listening on http://0.0.0.0:${actualPort}`);
   });
 }
 

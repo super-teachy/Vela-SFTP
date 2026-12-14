@@ -1,0 +1,1 @@
+import{Tt as e}from"./index-iJb6nD9h.js";var t=e(`arrow-down-left`,[[`path`,{d:`M17 7 7 17`,key:`15tmo1`}],[`path`,{d:`M17 17H7V7`,key:`1org7z`}]]);export{t};

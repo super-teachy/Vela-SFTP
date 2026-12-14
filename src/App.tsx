@@ -553,6 +553,9 @@ export default function App() {
     if (isCapacitorNative()) {
       root.dataset.native = 'true';
     }
+    if (typeof (window as any).VelaNative?.setStatusBarStyle === 'function') {
+      (window as any).VelaNative.setStatusBarStyle(theme === 'dark');
+    }
   }, [theme]);
 
   useEffect(() => {

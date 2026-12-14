@@ -1,4 +1,4 @@
-import { isCapacitorNative } from './serverConfig';
+import { isVelaNativeAvailable } from '../native/velaNative';
 import type {
   DeviceRole,
   DiscoveredDevice,
@@ -280,7 +280,7 @@ export async function scanBluetoothNearbyPeer(handshakePayload?: {
   const nav = navigator as unknown as WebBluetoothNavigator;
   if (!nav.bluetooth || typeof nav.bluetooth.requestDevice !== 'function') {
     throw new Error(
-      isCapacitorNative()
+      isVelaNativeAvailable()
         ? 'Web Bluetooth is unavailable in Android WebView; use Vela Native BLE GATT discovery instead.'
         : 'Web Bluetooth is unavailable in this browser. Open Vela SFTP in Chrome, Edge, or Android Chrome over HTTPS to scan nearby Bluetooth devices.'
     );

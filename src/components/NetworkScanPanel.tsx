@@ -247,7 +247,8 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
               <p className="text-[var(--md-on-surface-variant)]">
                 Run <code>npm run dev</code> on a computer on this Wi-Fi, then open{' '}
                 <code>http://&lt;LAN-IP&gt;:3000</code> on every device. You can also configure a
-                reachable Vela server URL in Settings.
+                reachable Vela server URL in Settings. Web Bluetooth needs HTTPS; use a trusted
+                HTTPS LAN server or the Android app to use Bluetooth scanning.
               </p>
             </div>
           </div>

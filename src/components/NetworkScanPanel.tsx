@@ -102,6 +102,7 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [isDraggingOverRadar, setIsDraggingOverRadar] = useState(false);
+  const staticHostWithoutServer = isGitHubPagesStaticHostWithoutServer();
 
   const btActive = isBluetoothEnabled(proximityMode);
   const nfcActive = isNativePluginReady && isNfcEnabled(proximityMode);
@@ -233,7 +234,7 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
           </div>
         </div>
 
-        {isGitHubPagesStaticHostWithoutServer() && (
+        {staticHostWithoutServer && (
           <div
             role="status"
             className="mt-4 flex items-start gap-3 rounded-2xl border border-[var(--md-error)]/30 bg-[var(--md-error-container)]/35 p-4 text-[var(--md-on-surface)]"
@@ -588,13 +589,19 @@ export const NetworkScanPanel: React.FC<NetworkScanPanelProps> = ({
                 </React.Fragment>
               ))
             ) : (
-              <span>Inspecting interfaces…</span>
+              <span>
+                {staticHostWithoutServer ? 'Unavailable on static hosting' : 'Inspecting interfaces…'}
+              </span>
             )}
           </div>
 
           <div className="font-mono-tabular shrink-0">
-            {lastScannedAt ? `Last scan ${formatClock(lastScannedAt)}` : 'Starting scan…'} ·{' '}
-            {autoScanEnabled ? 'Every 4s' : 'Manual'}
+            {staticHostWithoutServer
+              ? 'LAN scan requires a Vela server'
+              : lastScannedAt
+                ? `Last scan ${formatClock(lastScannedAt)}`
+                : 'Starting scan…'}
+            {!staticHostWithoutServer && ` · ${autoScanEnabled ? 'Every 4s' : 'Manual'}`}
           </div>
         </div>
 

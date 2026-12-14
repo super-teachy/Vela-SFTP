@@ -8,8 +8,12 @@ import zlib from 'node:zlib';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { WebSocket, WebSocketServer } from 'ws';
-import { pruneStaleChunkDirectories } from './src/server/chunkStorage';
-import { canReserveRelayStorage, getRelayFileReservationBytes } from './src/server/relayQuota';
+import { pruneStaleChunkDirectories } from './src/server/chunkStorage.ts';
+import { isAllowedCorsOrigin } from './src/server/cors.ts';
+import {
+  canReserveRelayStorage,
+  getRelayFileReservationBytes,
+} from './src/server/relayQuota.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -793,17 +797,7 @@ async function startServer(): Promise<void> {
 
     const origin = req.header('origin');
     if (origin) {
-      const isCapacitorOrLocal =
-        origin === 'https://localhost' ||
-        origin === 'https://super-teachy.github.io' ||
-        origin === 'http://localhost' ||
-        origin.startsWith('http://localhost:') ||
-        origin.startsWith('https://localhost:') ||
-        origin.startsWith('http://127.0.0.1') ||
-        origin.startsWith('capacitor://') ||
-        /^https?:\/\/(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(origin);
-
-      if (isCapacitorOrLocal || process.env.VELA_ALLOW_ALL_CORS === 'true') {
+      if (isAllowedCorsOrigin(origin) || process.env.VELA_ALLOW_ALL_CORS === 'true') {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
@@ -822,6 +816,11 @@ async function startServer(): Promise<void> {
   });
 
   app.use(express.json({ limit: '8mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({ status: 'ok' });
+  });
 
   // Periodic cleanup of expired sessions, global share links, and rate-limit buckets
   const cleanupTimer = setInterval(() => {

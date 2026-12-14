@@ -46,6 +46,8 @@ WebRTC direct sharing uses Google STUN services for connection negotiation. An o
 
 - `PORT`: HTTP and WebSocket listen port (default `3000`).
 - `NODE_ENV=production`: serve the Vite build from `dist/` instead of starting the Vite middleware.
+- `npm start`: run the backend and serve the production build; build first with `npm run build`.
+- Deploy on Node.js `22.12.0` or newer, set `NODE_ENV=production`, and terminate HTTPS at a trusted reverse proxy that supports WebSocket upgrades.
 - `VITE_API_BASE_URL`: optional build-time default API/signaling server URL for the client.
 - `VITE_PUBLIC_RECEIVER_URL`: optional build-time default URL used when constructing public receiver links.
 - `VITE_API_BASE_URL`: configure this to a publicly reachable Vela server for GitHub Pages and Android builds; it hosts the share metadata and short-lived HTTP/WebSocket signaling rooms.
@@ -53,6 +55,8 @@ WebRTC direct sharing uses Google STUN services for connection negotiation. An o
 - `VELA_ALLOW_ALL_CORS=true`: explicitly allows any requesting origin for CORS. Avoid enabling this on a public server unless that behavior is intended.
 
 The server's paired-session and signaled-share registries are process-local and are not persisted. A server restart invalidates those sessions and makes signaled links unavailable for new connections; an already-established direct WebRTC connection may continue. Paired-session ciphertext is temporary, bounded by `VELA_MAX_RELAY_STORAGE_BYTES`, and orphaned chunk directories are removed at startup; active sessions are pruned after the session TTL. The service is designed as a single-process coordinator; it is not a horizontally scaled/persistent signaling service. GitHub Pages is static hosting and does not provide API/signaling endpoints by itself, so configure a Vela server URL to create new global links from the hosted web app or Android.
+
+Use `/api/health` for deployment health checks. The current backend is a single-process service with in-memory discovery/session/share state and temporary chunk files; deploy one instance with writable temporary storage and do not scale horizontally without adding shared state and storage.
 
 Browser Wi-Fi profile detection is an estimate based on available browser network hints; it does not verify the actual Wi-Fi standard. Android can report native link details when the required permissions and platform support are available.
 
